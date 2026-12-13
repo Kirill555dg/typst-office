@@ -6,7 +6,7 @@
 [Документация](https://kirill555dg.github.io/typst-office/) · [Сборка и проверки](docs/native.md) · [Пример сравнения](https://kirill555dg.github.io/typst-office/demo/)
 
 ```sh
-uv tool install git+https://github.com/Kirill555dg/typst-office.git@v0.3.0
+uv tool install git+https://github.com/Kirill555dg/typst-office.git@v0.3.1
 typst-office build main.typ docx out/word --root . --form-pages 2
 typst-office build main.typ odt out/writer --root . --form-pages 2
 typst-office build slides.typ pptx out/slides --root .

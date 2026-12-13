@@ -8,7 +8,7 @@
 Эталонный PDF для проверки собирает компилятор Typst.
 
 ```sh
-uv tool install git+https://github.com/Kirill555dg/typst-office.git@v0.3.0
+uv tool install git+https://github.com/Kirill555dg/typst-office.git@v0.3.1
 typst-office build main.typ docx review --root . --form-pages 2
 typst-office build slides.typ pptx talk --root .
 ```
