@@ -15,7 +15,8 @@ pdf-proof diff approved.pdf candidate.pdf result --dpi 144 --threshold 0
 
 ## После конвертации
 
-Выгрузите результат из целевого редактора обратно в PDF. Если есть LibreOffice, можно получить предварительную оценку командой ниже.
+Для новой копии примените [автоматическую проверку](roundtrip.md).
+После ручной правки существующего DOCX выгрузите PDF из целевого редактора и сравните с оригиналом.
 
 ```sh
 soffice --headless --convert-to pdf --outdir roundtrip report.docx

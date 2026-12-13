@@ -14,11 +14,18 @@ def main(args=None):
     view.add_argument("after", type=Path)
     view.add_argument("output", type=Path, help="новая папка для HTML, PNG и JSON")
     view.add_argument("--threshold", type=int, default=0, help="допустимая разница канала RGB (0–255)")
-    export = sub.add_parser("export", help="выгрузить DOCX или PPTX")
+    export = sub.add_parser("export", help="выгрузить DOCX, ODT или PPTX")
     export.add_argument("source", type=Path)
     export.add_argument("dest", type=Path)
     export.add_argument("--mode", choices=["editable", "faithful", "flow"], default="editable")
-    for cmd in (view, export):
+    check = sub.add_parser("roundtrip", help="проверить Office через обратный экспорт LibreOffice")
+    check.add_argument("source", type=Path)
+    check.add_argument("format", choices=["docx", "odt", "pptx"])
+    check.add_argument("output", type=Path, help="новая папка для файлов и проверки")
+    check.add_argument("--mode", choices=["editable", "faithful", "flow"], default="faithful")
+    check.add_argument("--restore-paper", action="store_true",
+                       help="отдельно вернуть исходные границы бумаги при совпадении всех пикселей")
+    for cmd in (view, export, check):
         cmd.add_argument("--dpi", type=int, default=144)
     a = cli.parse_args(args)
     try:
@@ -29,6 +36,14 @@ def main(args=None):
             print(json.dumps(info["summary"], ensure_ascii=False))
             print((a.output / "index.html").resolve())
             return int(changed)
+        if a.command == "roundtrip":
+            from .roundtrip import roundtrip
+            data = roundtrip(a.source, a.format, a.output, a.mode, a.dpi, a.restore_paper)
+            for key in ("raw", "restored"):
+                if key in data:
+                    print(key, json.dumps(data[key]["summary"]))
+                    print((a.output / data[key]["review"]).resolve())
+            return int(not data["accepted"])
         from .office import convert
         if a.dest.exists() or a.dest.is_symlink():
             raise FileExistsError(f"Файл уже существует. Выберите новое имя для {a.dest}.")

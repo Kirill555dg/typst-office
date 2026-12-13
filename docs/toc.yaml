@@ -7,5 +7,7 @@ items:
     href: diff.md
   - name: Приёмка в Git
     href: review.md
-  - name: Word и PowerPoint
+  - name: Word, Writer и PowerPoint
     href: office.md
+  - name: Обратная сборка и сравнение
+    href: roundtrip.md

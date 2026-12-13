@@ -1,15 +1,19 @@
 """Small self-contained fixtures for the public Office conversion API."""
 
 import io
+import math
 import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import ZIP_STORED, ZipFile
 
 from docx import Document
 from docx.oxml.ns import qn
+from lxml import etree as xml
 from PIL import Image, ImageChops
+from pypdf import PdfWriter
+from pypdf.generic import NameObject, NumberObject
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 import pypdfium2 as pdfium
@@ -48,7 +52,7 @@ def example(path, *, rotated=False, blank=False, stream=None, font=b"Helvetica")
 
 def first_picture(dest):
     with ZipFile(dest) as z:
-        image = next(p for p in z.namelist() if "/media/" in p)
+        image = next(p for p in z.namelist() if "/media/" in p or p.startswith("Pictures/"))
         return Image.open(io.BytesIO(z.read(image))).convert("RGB")
 
 
@@ -73,7 +77,7 @@ class OfficeTests(unittest.TestCase):
             expected = bitmap.to_pil().convert("RGB")
             bitmap.close()
             page.close()
-        for suffix in ("docx", "pptx"):
+        for suffix in ("docx", "pptx", "odt"):
             with self.subTest(suffix=suffix):
                 dest = self.export(suffix, "faithful")
                 actual = first_picture(dest)
@@ -84,11 +88,64 @@ class OfficeTests(unittest.TestCase):
                     self.assertEqual(len(doc.slides), 2)
                     for slide in doc.slides:
                         self.assertEqual([s.shape_type for s in slide.shapes], [MSO_SHAPE_TYPE.PICTURE])
-                else:
+                elif suffix == "docx":
                     doc = Document(dest)
                     self.assertEqual(len(doc._element.xpath("//wp:anchor")), 2)
                     self.assertFalse(doc._element.xpath("//w:t"))
         self.assertEqual(self.original, self.src.read_bytes())
+
+    def test_odt_includes_only_local_frames_and_declares_each_layout(self):
+        example(self.src, rotated=True)
+        dest = self.export("odt", "faithful")
+        with ZipFile(dest) as z:
+            self.assertEqual(z.infolist()[0].filename, "mimetype")
+            self.assertEqual(z.infolist()[0].compress_type, ZIP_STORED)
+            self.assertEqual(z.read("mimetype"), b"application/vnd.oasis.opendocument.text")
+            content = xml.fromstring(z.read("content.xml"))
+            styles = xml.fromstring(z.read("styles.xml"))
+            manifest = xml.fromstring(z.read("META-INF/manifest.xml"))
+            names = ["Pictures/1.png", "Pictures/2.png"]
+            self.assertEqual(content.xpath("//draw:image/@xlink:href", namespaces=content.nsmap), names)
+            self.assertEqual(content.xpath("//style:paragraph-properties/@fo:break-before",
+                                           namespaces=content.nsmap), ["auto", "page"])
+            self.assertEqual(styles.xpath("//style:page-layout-properties/@style:print-orientation",
+                                          namespaces=styles.nsmap), ["portrait", "landscape"])
+            declared = manifest.xpath("//manifest:file-entry/@manifest:full-path", namespaces=manifest.nsmap)
+            self.assertCountEqual(declared, ["/", "content.xml", "styles.xml", *names])
+            for name, size in zip(names, [(400, 640), (640, 400)]):
+                with Image.open(io.BytesIO(z.read(name))) as image:
+                    self.assertEqual(image.size, size)
+
+    def test_faithful_mixed_sizes_warn_before_fitting_a_single_deck(self):
+        example(self.src, rotated=True)
+        with self.assertWarnsRegex(UserWarning, "Page 2: PPTX uses a single slide size"):
+            self.export("pptx", "faithful")
+        self.assertEqual(len(Document(self.export("docx", "faithful")).sections), 2)
+
+    def test_faithful_keeps_physical_user_unit(self):
+        pdf = PdfWriter()
+        pg = pdf.add_blank_page(150, 100)
+        pg[NameObject("/UserUnit")] = NumberObject(2)
+        pdf.write(self.src)
+        for suffix in ("odt", "docx", "pptx"):
+            with self.subTest(suffix=suffix):
+                dest = self.export(suffix, "faithful")
+                self.assertEqual(first_picture(dest).size, (600, 400))
+
+    def test_faithful_belongs_to_outermost_pixel_on_every_edge(self):
+        # A 960 pt edge rounded to 33867 hundredths of a millimetre would
+        # create a 1921st pixel on export, causing full-page resampling.
+        pdf = PdfWriter()
+        pdf.add_blank_page(960, 540)
+        pdf.write(self.src)
+        deck = Presentation(self.export("pptx", "faithful"))
+        slide = deck.slides[0]
+        self.assertEqual(math.ceil(round(deck.slide_width.mm * 100) * 144 / 2540), 1920)
+        picture = slide.shapes[0]
+        guards = (picture.left.pt, picture.top.pt,
+                  deck.slide_width.pt - picture.left.pt - picture.width.pt,
+                  deck.slide_height.pt - picture.top.pt - picture.height.pt)
+        self.assertTrue(all(.05 < guard < .5 for guard in guards))
 
     def test_editable_removes_replaced_text_from_picture(self):
         for suffix in ("docx", "pptx"):
@@ -177,6 +234,7 @@ class OfficeTests(unittest.TestCase):
 
     def test_bad_arguments(self):
         for suffix, mode, dpi in (("md", "editable", 96), ("pptx", "flow", 96),
+                                  ("odt", "editable", 96), ("odt", "flow", 96),
                                   ("docx", "bad", 96), ("docx", "editable", 0)):
             with self.subTest(suffix=suffix, mode=mode, dpi=dpi), self.assertRaises(ValueError):
                 convert(self.src, self.root / ("bad." + suffix), mode, dpi)

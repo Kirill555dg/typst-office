@@ -18,10 +18,13 @@ from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
 from docx.text.paragraph import Paragraph
 from lxml import etree as xml
+from pypdf import PdfReader
 from pptx import Presentation
 from pptx.dml.color import RGBColor as PptRGB
 from pptx.enum.text import MSO_AUTO_SIZE, MSO_ANCHOR
 from pptx.util import Pt as PptPt
+
+from .odt import Odt
 
 
 @dataclass(frozen=True)
@@ -171,11 +174,32 @@ def _extract(page, *, flow=False, word=False):
     return lines, skipped
 
 
-def _render(page, dpi):
+def _edge(points, dpi, *, ppt=False):
+    """Prefer the nearest supported length with an unchanged pixel count."""
+    # Writer stores twentieths of a point. Impress and LO's PDF writer use
+    # hundredths of a millimetre. On a pixel boundary rounding up adds a
+    # whole column or row, e.g. 960 pt -> 960.009449 pt -> 1921 px at 144 dpi.
+    # LO may still snap DOCX dimensions to standard paper sizes at import.
+    units = 2540 / 72 if ppt else 20
+    scale = dpi / 72
+    wanted = math.ceil(points * scale)
+    base = round(points * units)
+    for step in (0, -1, 1, -2, 2):
+        candidate = (base + step) / units
+        printed = round(candidate * 2540 / 72) * 72 / 2540
+        if candidate > 0 and math.ceil(printed * scale) == wanted:
+            return candidate
+    return points
+
+
+def _render(page, dpi, unit=1):
     w, h = page.get_size()
-    if math.ceil(w * dpi / 72) * math.ceil(h * dpi / 72) > 65_000_000:
+    scale = dpi * unit / 72
+    if not all(math.isfinite(x) and x > 0 for x in (w, h, scale)):
+        raise ValueError("Invalid page size, DPI or UserUnit")
+    if math.ceil(w * scale) * math.ceil(h * scale) > 65_000_000:
         raise ValueError("Page too large to rasterize safely. Use a smaller DPI.")
-    bitmap = page.render(scale=dpi / 72)
+    bitmap = page.render(scale=scale, rev_byteorder=True, draw_annots=True)
     try:
         stream = io.BytesIO()
         bitmap.to_pil().save(stream, format="PNG")
@@ -200,10 +224,10 @@ def _paragraph(p, height):
     pf.widow_control = False
 
 
-def _backdrop(p, image, width, height):
+def _backdrop(p, image, width, height, guard):
     # A floating anchor, not an inline picture, avoids an extra blank page
     # when the image fills the sheet. No relationship to external files.
-    inline = p.add_run().add_picture(image, width=Pt(width), height=Pt(height))._inline
+    inline = p.add_run().add_picture(image, width=Pt(width - 2 * guard), height=Pt(height - 2 * guard))._inline
     inline.tag = qn("wp:anchor")
     inline.attrib.update(dict(distT="0", distB="0", distL="0", distR="0",
                               simplePos="0", relativeHeight="0", behindDoc="1",
@@ -215,7 +239,7 @@ def _backdrop(p, image, width, height):
         pos = OxmlElement("wp:position" + axis)
         pos.set("relativeFrom", "page")
         offset = OxmlElement("wp:posOffset")
-        offset.text = "0"
+        offset.text = str(int(Pt(guard)))
         pos.append(offset)
         inline.insert(idx, pos)
     inline.insert(4, OxmlElement("wp:wrapNone"))
@@ -285,11 +309,10 @@ def _flow(doc, lines):
         previous = line
 
 
-def _word(doc, page, image, lines, flow, index):
-    w, h = page.get_size()
+def _word(doc, w, h, image, lines, flow, index, guard):
     page_break = bool(index)
     s = doc.sections[-1]
-    if index and (abs(s.page_width.pt - w) > .1 or abs(s.page_height.pt - h) > .1):
+    if index and (s.page_width.twips, s.page_height.twips) != (Pt(w).twips, Pt(h).twips):
         s = doc.add_section(WD_SECTION.NEW_PAGE)
         page_break = False
     s.page_width, s.page_height = Pt(w), Pt(h)
@@ -303,7 +326,7 @@ def _word(doc, page, image, lines, flow, index):
         p = doc.add_paragraph()
         _paragraph(p, 1)
         p.paragraph_format.page_break_before = page_break
-        _backdrop(p, image, w, h)
+        _backdrop(p, image, w, h, guard)
         for i, line in enumerate(lines, 1):
             _word_box(p, line, w, index * 100000 + i)
 
@@ -323,18 +346,21 @@ def _blocks(lines):
         yield block
 
 
-def _slide(deck, page, image, lines, index):
-    w, h = page.get_size()
+def _slide(deck, w, h, image, lines, index, guard):
     if not index:
         # PowerPoint enforces a slide size between one and 56 inches.
         factor = min(4032 / max(w, h), max(1, 72 / min(w, h)))
         deck.slide_width = PptPt(max(72, w * factor))
         deck.slide_height = PptPt(max(72, h * factor))
     width, height = deck.slide_width.pt, deck.slide_height.pt
+    if guard and (abs(width - w) > .001 or abs(height - h) > .001):
+        warnings.warn(f"Page {index + 1}: PPTX uses a single slide size. This page will be scaled "
+                      "to fit. Use ODT for mixed page sizes.", stacklevel=3)
     scale = min(width / w, height / h)
     dx, dy = (width - w * scale) / 2, (height - h * scale) / 2
     slide = deck.slides.add_slide(deck.slide_layouts[6])
-    slide.shapes.add_picture(image, PptPt(dx), PptPt(dy), PptPt(w * scale), PptPt(h * scale))
+    slide.shapes.add_picture(image, PptPt(dx + guard), PptPt(dy + guard),
+                             PptPt(w * scale - 2 * guard), PptPt(h * scale - 2 * guard))
     for block in _blocks(lines):
         first = block[0]
         size = first.size
@@ -359,17 +385,23 @@ def _slide(deck, page, image, lines, index):
 
 
 def convert(src: Path, dest: Path, mode: str, dpi: int):
-    """Convert to .docx or .pptx. Does not launch Office, execute macros or use OCR."""
+    """Convert to .docx, .odt or .pptx. Does not launch Office, execute macros or use OCR."""
     src, dest = Path(src), Path(dest)
     kind = dest.suffix.lower()
-    if kind not in (".pptx", ".docx"):
-        raise ValueError("Expected a .pptx or .docx destination")
+    formats = {".docx": Document, ".odt": Odt, ".pptx": Presentation}
+    if kind not in formats:
+        raise ValueError("Expected a .pptx, .docx or .odt destination")
+    if kind == ".odt" and mode != "faithful":
+        raise ValueError("ODT supports faithful mode only")
     if mode not in ("editable", "faithful", "flow") or (mode == "flow" and kind != ".docx"):
         raise ValueError("Modes: faithful, editable or flow (Word only)")
     if dpi <= 0:
         raise ValueError("DPI must be positive")
-    office = Document() if kind == ".docx" else Presentation()
-    with pdfium.PdfDocument(src) as doc:
+    office = formats[kind]()
+    with src.open("rb") as stream, pdfium.PdfDocument(src) as doc:
+        if mode == "faithful":
+            doc.init_forms()
+            reader = PdfReader(stream)
         if not len(doc):
             raise ValueError("Empty PDF")
         for idx in range(len(doc)):
@@ -379,11 +411,22 @@ def convert(src: Path, dest: Path, mode: str, dpi: int):
                 if mode != "faithful" and (not lines or skipped):
                     warnings.warn(f"Page {idx+1}: {len(lines)} editable lines, {skipped} unsupported text objects. "
                                   "Review the result.", stacklevel=2)
-                image = None if mode == "flow" and lines else _render(page, dpi)
+                w, h = page.get_size()
+                guard, unit = 0, 1
+                if mode == "faithful":
+                    unit = float(reader.pages[idx].user_unit)
+                    w, h = (_edge(x * unit, dpi, ppt=kind == ".pptx") for x in (w, h))
+                    # An edge at 0 can shift outside the sheet by 0.05 pt in
+                    # LO and trigger resampling in PDFium. Keep each boundary
+                    # inside its outermost pixel even after this conversion.
+                    guard = min(.15, 36 / dpi, min(w, h) / 8)
+                image = None if mode == "flow" and lines else _render(page, dpi, unit)
                 if kind == ".docx":
-                    _word(office, page, image, lines, mode == "flow", idx)
+                    _word(office, w, h, image, lines, mode == "flow", idx, guard)
+                elif kind == ".odt":
+                    office.add_page(image, w, h, guard)
                 else:
-                    _slide(office, page, image, lines, idx)
+                    _slide(office, w, h, image, lines, idx, guard)
             finally:
                 page.close()
     office.save(dest)
