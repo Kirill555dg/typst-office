@@ -5,7 +5,7 @@
 [Документация](https://kirill555dg.github.io/pdf-proof/) · [Сравнение в браузере](https://kirill555dg.github.io/pdf-proof/demo/) · [Проверка в Git](docs/review.md) · [Экспорт](docs/office.md)
 
 ```sh
-uv tool install git+https://github.com/Kirill555dg/pdf-proof.git@v0.1.0
+uv tool install git+https://github.com/Kirill555dg/pdf-proof.git@v0.1.1
 pdf-proof diff before.pdf after.pdf review
 pdf-proof export report.pdf report.docx --mode editable
 pdf-proof export slides.pdf slides.pptx --mode faithful

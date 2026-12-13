@@ -130,7 +130,10 @@ def _extract(page, *, flow=False, word=False):
                 face = "Cambria Math"
             style = Style(face, size, font.get_weight() >= 600 or "bold" in name,
                           "italic" in name or "oblique" in name, tuple(v.value for v in rgba[:3]))
-            spans.append((top - y, x - left, obj.get_bounds()[2] - left, text, style))
+            # A substituted family (e.g. Chrom Fixed OTF) can hide a PDF
+            # BaseFont of Courier. Keep the same spacing policy on headless hosts.
+            mono = any(mark in name or mark in face.lower() for mark in ("mono", "courier"))
+            spans.append((top - y, x - left, obj.get_bounds()[2] - left, text, style, mono))
             active.append(obj)
         if not flow:
             for obj in active:
@@ -142,12 +145,11 @@ def _extract(page, *, flow=False, word=False):
     # Build runs by baseline. Keep wide spaces between columns, labels and
     # table cells as geometric gaps, avoiding a single textbox across columns.
     lines = []
-    for y, x, end, text, style in sorted(spans, key=lambda span: (round(span[0], 1), span[1])):
+    for y, x, end, text, style, mono in sorted(spans, key=lambda span: (round(span[0], 1), span[1])):
         current = lines[-1] if lines else None
         gap = x - current.right if current else 0
         # Trailing punctuation can leave a wide ink gap in a monospace
         # font. A normal code-space after a comma is still the same textbox.
-        mono = "mono" in style.face.lower() or "courier" in style.face.lower()
         limit = (1.2 if mono else .8) * style.size
         if not current or abs(current.y - y) > .1 or gap > limit or gap < -style.size:
             current = Line(x, y, end)

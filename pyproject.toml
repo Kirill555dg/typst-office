@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdf-proof"
-version = "0.1.0"
+version = "0.1.1"
 description = "Compare PDF pages locally and produce visual or editable Office copies."
 authors = [{name = "Kirill555dg"}]
 license = "MIT"

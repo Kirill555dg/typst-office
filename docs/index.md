@@ -7,7 +7,7 @@
 - Установка
 
   ```sh
-  uv tool install git+https://github.com/Kirill555dg/pdf-proof.git@v0.1.0
+  uv tool install git+https://github.com/Kirill555dg/pdf-proof.git@v0.1.1
   pdf-proof --help
   ```
 

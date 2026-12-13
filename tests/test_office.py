@@ -3,6 +3,7 @@
 import io
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -158,6 +159,21 @@ class OfficeTests(unittest.TestCase):
         runs = [s for s in slide.shapes if s.has_text_frame]
         self.assertEqual([s.text for s in runs], ["check(a, total)"])
         self.assertEqual(len(runs[0].text_frame.paragraphs[0].runs), 2)
+
+    def test_substitute_family_preserves_courier_spacing_and_columns(self):
+        # The PDF specifies Courier even if the host has no Courier family.
+        with patch.object(pdfium.PdfFont, "get_family_name", return_value="Chrom Fixed OTF"):
+            for advance, expected in ((b"75.6", ["check(a, total)"]), (b"140", ["check(a,", "total)"])):
+                with self.subTest(advance=advance):
+                    stream = (b"BT /F 14 Tf 0 g 25 160 Td (check\\050a,) Tj "
+                              b"0.3 0.1 0.4 rg " + advance + b" 0 Td (total\\051) Tj ET")
+                    example(self.src, stream=stream, font=b"Courier")
+                    slide = Presentation(self.export("pptx")).slides[0]
+                    boxes = [s for s in slide.shapes if s.has_text_frame]
+                    self.assertEqual([s.text for s in boxes], expected)
+                    runs = [r for s in boxes for r in s.text_frame.paragraphs[0].runs]
+                    self.assertEqual(len(runs), 2)
+                    self.assertNotEqual(runs[0].font.color.rgb, runs[1].font.color.rgb)
 
     def test_bad_arguments(self):
         for suffix, mode, dpi in (("md", "editable", 96), ("pptx", "flow", 96),
