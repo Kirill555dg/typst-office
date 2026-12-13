@@ -57,6 +57,10 @@ class Build(unittest.TestCase):
         self.assertEqual(len(presentation.slides), 2)
         for slide in presentation.slides:
             self.assertTrue(any(s.has_text_frame and s.text.strip() for s in slide.shapes))
+            for shape in slide.shapes:
+                if shape.has_text_frame:
+                    for p in shape.text_frame.paragraphs:
+                        self.assertTrue(all(r.font.name == "Libertinus Serif" for r in p.runs))
 
     def test_unsupported(self):
         with self.assertRaisesRegex(ValueError, "ODT"):

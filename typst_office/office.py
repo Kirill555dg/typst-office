@@ -109,6 +109,10 @@ def _extract(page, *, flow=False, word=False):
             a, b, c, d, x, y = obj.get_matrix().get()
             font = obj.get_font()
             face = font.get_family_name() or font.get_base_name().split("+")[-1]
+            # Typst's bundled Libertinus face can surface as a PostScript
+            # identifier. Office needs a family name, with weight on the run.
+            if re.fullmatch(r"LibertinusSerif-(?:Regular|Bold|Italic|BoldItalic|Semibold|SemiboldItalic)", face):
+                face = "Libertinus Serif"
             name = font.get_base_name().lower()
             size = round(obj.get_font_size() * d, 2)
             rgba = [ctypes.c_uint() for _ in range(4)]

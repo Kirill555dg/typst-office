@@ -26,7 +26,7 @@ jobs:
       - name: Install LibreOffice and Typst Office
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libreoffice-writer libreoffice-impress
+          sudo apt-get install -y --no-install-recommends libreoffice-writer libreoffice-impress fontconfig fonts-liberation
           python3 -m venv .venv
           .venv/bin/python -m pip install .
           libreoffice --version
@@ -37,6 +37,14 @@ jobs:
           echo "a6044cbad2a954deb921167e257e120ac0a16b20339ec01121194ff9d394996d  typst.tar.xz" | sha256sum -c -
           tar xf typst.tar.xz "$file/typst"
           echo "$PWD/$file" >> "$GITHUB_PATH"
+      - name: Make the example font available to Impress
+        run: |
+          curl -fsSL --retry 3 https://static.crates.io/crates/typst-assets/typst-assets-0.14.2.crate -o fonts.tgz
+          echo "5613cb719a6222fe9b74027c3625d107767ec187bff26b8fc931cf58942c834f  fonts.tgz" | sha256sum -c -
+          mkdir -p "$HOME/.local/share/fonts"
+          tar -xzf fonts.tgz --strip-components=3 -C "$HOME/.local/share/fonts" --wildcards 'typst-assets-0.14.2/files/fonts/LibertinusSerif-*.otf'
+          fc-cache -f
+          fc-match 'Libertinus Serif' | grep -F 'Libertinus'
       - name: Validate editable Office files
         run: |
           .venv/bin/python -m unittest discover -s tests
