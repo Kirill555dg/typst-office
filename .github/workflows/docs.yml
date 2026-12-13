@@ -1,0 +1,63 @@
+name: Documentation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'pdf_proof/diff_pdf.py'
+      - 'pyproject.toml'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build Russian documentation
+        run: |
+          npm exec --yes --ignore-scripts --registry=https://registry.npmjs.org/ \
+            --package=@diplodoc/cli@5.73.3 -- yfm build \
+            -i docs -o _site --langs ru --search --strict --no-interface-feedback
+          test -s _site/index.html
+      - name: Check CLI and build interactive sample
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install .
+          .venv/bin/python -m unittest discover -s tests
+          result=0
+          .venv/bin/pdf-proof diff docs/_files/before.pdf docs/_files/after.pdf _site/demo || result=$?
+          test "$result" = 1
+          test -s _site/demo/index.html
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

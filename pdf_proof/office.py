@@ -1,0 +1,387 @@
+"""Export a PDF to an Office facsimile, editable text layers or a Word text draft."""
+from __future__ import annotations
+
+import ctypes
+import io
+import math
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+import warnings
+
+import pypdfium2 as pdfium
+import pypdfium2.raw as pdf
+from docx import Document
+from docx.enum.section import WD_SECTION
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Pt, RGBColor
+from docx.text.paragraph import Paragraph
+from lxml import etree as xml
+from pptx import Presentation
+from pptx.dml.color import RGBColor as PptRGB
+from pptx.enum.text import MSO_AUTO_SIZE, MSO_ANCHOR
+from pptx.util import Pt as PptPt
+
+
+@dataclass(frozen=True)
+class Style:
+    face: str
+    size: float
+    bold: bool
+    italic: bool
+    rgb: tuple[int, int, int]
+
+
+@dataclass
+class Line:
+    x: float
+    y: float  # Baseline from top of page, in PDF points.
+    right: float
+    runs: list[tuple[str, Style]] = field(default_factory=list)
+    gaps: tuple[int, ...] = ()
+
+    @property
+    def size(self):
+        return max(s.size for _, s in self.runs)
+
+    def append(self, text, style):
+        if self.runs and self.runs[-1][1] == style:
+            self.runs[-1] = self.runs[-1][0] + text, style
+        else:
+            self.runs.append((text, style))
+
+
+def _word_gaps(text_page, left, top):
+    """Measure per-space justification in PDF points before hiding the text."""
+    gaps = {}
+    for i in range(1, text_page.count_chars() - 1):
+        if pdf.FPDFText_GetUnicode(text_page, i) not in (32, 160):
+            continue
+        x, y = ctypes.c_double(), ctypes.c_double()
+        if not pdf.FPDFText_GetCharOrigin(text_page, i, x, y):
+            continue
+        try:
+            prev = text_page.get_charbox(i - 1, loose=True)
+            space = text_page.get_charbox(i, loose=True)
+            following = text_page.get_charbox(i + 1, loose=True)
+        except pdfium.PdfiumError:
+            continue
+        advance = following[0] - prev[2]
+        if advance > 0:
+            gaps.setdefault(round(top - y.value, 1), []).append(
+                (x.value - left, advance, space[2] - space[0]))
+    return gaps
+
+
+def _match_gaps(line, gaps):
+    # Some PDFs encode a gap through positioning only. Do not guess unless
+    # every space has a counterpart and its width is credible for this font.
+    widths = [(span, nominal) for x, span, nominal in gaps if line.x <= x < line.right]
+    if len(widths) != sum(t.count(" ") for t, _ in line.runs):
+        return ()
+    result = []
+    for span, nominal in widths:
+        if nominal < .1 and "times" in line.runs[0][1].face.lower():
+            nominal = line.size / 4
+        delta = span - nominal
+        result.append(round(delta * 20) if nominal > 0 and .3 <= abs(delta) < line.size else 0)
+    return tuple(result) if any(result) else ()
+
+
+def _extract(page, *, flow=False, word=False):
+    """Deactivate only the glyphs actually replaced. Source bytes are never saved."""
+    spans = []
+    skipped = 0
+    left, bottom, right, top = page.get_bbox()
+    if page.get_rotation():
+        return [], 1
+    text_page = page.get_textpage()
+    try:
+        # Keep transformed Form XObjects, mathematical fonts and clipping text in
+        # the bitmap. Converting their coordinates to ordinary runs loses meaning.
+        active = []
+        gaps = _word_gaps(text_page, left, top) if word and not flow else {}
+        for obj in page.get_objects(filter=[pdf.FPDF_PAGEOBJ_TEXT], textpage=text_page):
+            a, b, c, d, x, y = obj.get_matrix().get()
+            font = obj.get_font()
+            face = font.get_family_name() or font.get_base_name().split("+")[-1]
+            name = font.get_base_name().lower()
+            size = round(obj.get_font_size() * d, 2)
+            rgba = [ctypes.c_uint() for _ in range(4)]
+            ok = pdf.FPDFPageObj_GetFillColor(obj, *rgba)
+            if (obj.level or abs(b) > .001 or abs(c) > .001 or a <= 0 or d <= 0 or
+                    abs(a - d) > .02 * d or not 1 <= size <= 400 or not ok or
+                    rgba[3].value != 255 or pdf.FPDFTextObj_GetTextRenderMode(obj) != 0
+                    or not (left - .1 <= x < right and bottom < y <= top + .1)
+                    or ("math" in name and not flow)):
+                skipped += 1
+                continue
+            # PDFium exposes some discretionary hyphens as STX.
+            text = obj.extract().replace("\x02", "\u00ad")
+            if not flow:
+                text = text.replace("\u00ad", "-")
+            if not text.strip():
+                continue
+            if re.search(r"[\x00-\x08\x0b-\x1f\ufffd\ufffe\uffff]", text):
+                skipped += 1
+                continue
+            if "math" in name:
+                face = "Cambria Math"
+            style = Style(face, size, font.get_weight() >= 600 or "bold" in name,
+                          "italic" in name or "oblique" in name, tuple(v.value for v in rgba[:3]))
+            spans.append((top - y, x - left, obj.get_bounds()[2] - left, text, style))
+            active.append(obj)
+        if not flow:
+            for obj in active:
+                if not pdf.FPDFPageObj_SetIsActive(obj, False):
+                    raise ValueError("PDFium could not separate the text from the background")
+    finally:
+        text_page.close()
+
+    # Build runs by baseline. Keep wide spaces between columns, labels and
+    # table cells as geometric gaps, avoiding a single textbox across columns.
+    lines = []
+    for y, x, end, text, style in sorted(spans, key=lambda span: (round(span[0], 1), span[1])):
+        current = lines[-1] if lines else None
+        gap = x - current.right if current else 0
+        # Trailing punctuation can leave a wide ink gap in a monospace
+        # font. A normal code-space after a comma is still the same textbox.
+        mono = "mono" in style.face.lower() or "courier" in style.face.lower()
+        limit = (1.2 if mono else .8) * style.size
+        if not current or abs(current.y - y) > .1 or gap > limit or gap < -style.size:
+            current = Line(x, y, end)
+            lines.append(current)
+        else:
+            prior = current.runs[-1][0]
+            if prior.endswith(" ") and text.startswith(" "):
+                text = text[1:]
+            if (gap > .18 * style.size and not prior[-1].isspace() and not text[0].isspace()
+                    and text[0] not in ".,:;)]»"):
+                text = " " + text
+        current.append(text, style)
+        current.right = max(current.right, end)
+    for line in lines:
+        text, style = line.runs[-1]
+        line.runs[-1] = text.rstrip(), style
+        if gaps:
+            line.gaps = _match_gaps(line, gaps.get(round(line.y, 1), ()))
+    return lines, skipped
+
+
+def _render(page, dpi):
+    w, h = page.get_size()
+    if math.ceil(w * dpi / 72) * math.ceil(h * dpi / 72) > 65_000_000:
+        raise ValueError("Page too large to rasterize safely. Use a smaller DPI.")
+    bitmap = page.render(scale=dpi / 72)
+    try:
+        stream = io.BytesIO()
+        bitmap.to_pil().save(stream, format="PNG")
+        stream.seek(0)
+        return stream
+    finally:
+        bitmap.close()
+
+
+def _font(run, style, *, ppt=False, scale=1):
+    f = run.font
+    f.name = style.face
+    f.bold, f.italic = style.bold, style.italic
+    f.size = (PptPt if ppt else Pt)(style.size * scale)
+    f.color.rgb = (PptRGB if ppt else RGBColor)(*style.rgb)
+
+
+def _paragraph(p, height):
+    pf = p.paragraph_format
+    pf.space_before = pf.space_after = Pt(0)
+    pf.line_spacing = Pt(height)
+    pf.widow_control = False
+
+
+def _backdrop(p, image, width, height):
+    # A floating anchor, not an inline picture, avoids an extra blank page
+    # when the image fills the sheet. No relationship to external files.
+    inline = p.add_run().add_picture(image, width=Pt(width), height=Pt(height))._inline
+    inline.tag = qn("wp:anchor")
+    inline.attrib.update(dict(distT="0", distB="0", distL="0", distR="0",
+                              simplePos="0", relativeHeight="0", behindDoc="1",
+                              locked="0", layoutInCell="1", allowOverlap="1"))
+    pos = OxmlElement("wp:simplePos")
+    pos.attrib.update(dict(x="0", y="0"))
+    inline.insert(0, pos)
+    for idx, axis in enumerate(("H", "V"), 1):
+        pos = OxmlElement("wp:position" + axis)
+        pos.set("relativeFrom", "page")
+        offset = OxmlElement("wp:posOffset")
+        offset.text = "0"
+        pos.append(offset)
+        inline.insert(idx, pos)
+    inline.insert(4, OxmlElement("wp:wrapNone"))
+
+
+def _word_box(anchor, item, width, serial):
+    # Word's legacy text-frame representation also opens in LibreOffice.
+    # It stores ordinary w:p/w:r/w:t text, not an OCR string over a scan.
+    ns = "urn:schemas-microsoft-com:vml"
+    size = item.size
+    x = max(0, item.x)
+    y = max(0, item.y - .96 * size)
+    w = min(width - x, item.right - x + max(size, .1 * (item.right - x)))
+    wrap = OxmlElement("w:pict")
+    shape = xml.SubElement(wrap, "{%s}rect" % ns, nsmap={"v": ns})
+    shape.attrib.update(dict(id=f"pdftext{serial}", filled="f", stroked="f",
+        style=(f"position:absolute;margin-left:{x:.3f}pt;margin-top:{y:.3f}pt;"
+               f"width:{w:.3f}pt;height:{size * 1.4:.3f}pt;z-index:{serial};"
+               "mso-position-horizontal-relative:page;mso-position-vertical-relative:page;")))
+    tb = xml.SubElement(shape, "{%s}textbox" % ns, inset="0,0,0,0",
+                        style="mso-fit-shape-to-text:f")
+    content = OxmlElement("w:txbxContent")
+    tb.append(content)
+    node = OxmlElement("w:p")
+    content.append(node)
+    p = Paragraph(node, anchor)
+    _paragraph(p, 1.2 * size)
+    adjustments = iter(item.gaps)
+    for text, style in item.runs:
+        fragments = re.split("( )", text) if item.gaps else [text]
+        for fragment in filter(None, fragments):
+            run = p.add_run(fragment)
+            _font(run, style)
+            extra = next(adjustments, 0) if fragment == " " else 0
+            if extra:
+                # A word-space is a styled run, not repeated literal spaces.
+                node = OxmlElement("w:spacing")
+                node.set(qn("w:val"), str(extra))
+                run._r.get_or_add_rPr().insert_element_before(node, "w:sz", "w:szCs", "w:highlight")
+    anchor.add_run()._r.append(wrap)
+
+
+def _flow(doc, lines):
+    # Join continuation lines within a source page. This is a linear text
+    # draft: complex equations and tables need separate reconstruction.
+    previous = None
+    for line in lines:
+        size = line.size
+        first = line.runs[0][1]
+        gap = line.y - previous.y if previous else 0
+        last = previous.runs[-1] if previous else None
+        same = (previous and .85 * size < gap < 1.7 * size and last[1] == first
+                and -3 * size < line.x - previous.x < .5 * size
+                and previous.right - previous.x > 12 * size and not first.bold
+                and "mono" not in first.face.lower() and "courier" not in first.face.lower()
+                and not last[0].rstrip().endswith((".", "!", "?", ":", ";")))
+        if not same:
+            p = doc.add_paragraph()
+            _paragraph(p, max(10, size * 1.4))
+            p.paragraph_format.space_after = Pt(4)
+        elif last[0].endswith("\u00ad"):
+            p.runs[-1].text = p.runs[-1].text[:-1]
+        elif not last[0].endswith("-"):
+            p.add_run(" ")
+        for text, style in line.runs:
+            _font(p.add_run(text), style)
+        previous = line
+
+
+def _word(doc, page, image, lines, flow, index):
+    w, h = page.get_size()
+    page_break = bool(index)
+    s = doc.sections[-1]
+    if index and (abs(s.page_width.pt - w) > .1 or abs(s.page_height.pt - h) > .1):
+        s = doc.add_section(WD_SECTION.NEW_PAGE)
+        page_break = False
+    s.page_width, s.page_height = Pt(w), Pt(h)
+    s.top_margin = s.left_margin = s.right_margin = s.bottom_margin = Pt(30 if flow else 0)
+    s.header_distance = s.footer_distance = Pt(0)
+    if flow and lines:
+        start = len(doc.paragraphs)
+        _flow(doc, lines)
+        doc.paragraphs[start].paragraph_format.page_break_before = page_break
+    else:
+        p = doc.add_paragraph()
+        _paragraph(p, 1)
+        p.paragraph_format.page_break_before = page_break
+        _backdrop(p, image, w, h)
+        for i, line in enumerate(lines, 1):
+            _word_box(p, line, w, index * 100000 + i)
+
+
+def _blocks(lines):
+    """Combine left-aligned lines in titles and paragraphs, but not adjacent columns."""
+    block = []
+    for line in lines:
+        if block:
+            prev = block[-1]
+            if (abs(prev.x - line.x) > .5 or not .9 * line.size <= line.y - prev.y <= 1.6 * line.size
+                    or prev.runs[0][1] != line.runs[0][1] or prev.size != line.size):
+                yield block
+                block = []
+        block.append(line)
+    if block:
+        yield block
+
+
+def _slide(deck, page, image, lines, index):
+    w, h = page.get_size()
+    if not index:
+        # PowerPoint enforces a slide size between one and 56 inches.
+        factor = min(4032 / max(w, h), max(1, 72 / min(w, h)))
+        deck.slide_width = PptPt(max(72, w * factor))
+        deck.slide_height = PptPt(max(72, h * factor))
+    width, height = deck.slide_width.pt, deck.slide_height.pt
+    scale = min(width / w, height / h)
+    dx, dy = (width - w * scale) / 2, (height - h * scale) / 2
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.shapes.add_picture(image, PptPt(dx), PptPt(dy), PptPt(w * scale), PptPt(h * scale))
+    for block in _blocks(lines):
+        first = block[0]
+        size = first.size
+        x, y = dx + scale * first.x, dy + scale * (first.y - size)
+        span = min(width - x, (max(l.right for l in block) - first.x + size) * scale)
+        extent = (block[-1].y - first.y + 1.35 * size) * scale
+        shape = slide.shapes.add_textbox(PptPt(x), PptPt(max(0, y)), PptPt(span), PptPt(extent))
+        frame = shape.text_frame
+        frame.auto_size = MSO_AUTO_SIZE.NONE
+        frame.margin_left = frame.margin_top = frame.margin_right = frame.margin_bottom = 0
+        frame.word_wrap = False
+        frame.vertical_anchor = MSO_ANCHOR.TOP
+        for i, line in enumerate(block):
+            p = frame.add_paragraph() if i else frame.paragraphs[0]
+            p.space_before = p.space_after = PptPt(0)
+            step = line.y - block[i-1].y if i else 1.2 * size
+            p.line_spacing = PptPt(step * scale)
+            for text, style in line.runs:
+                run = p.add_run()
+                run.text = text
+                _font(run, style, ppt=True, scale=scale)
+
+
+def convert(src: Path, dest: Path, mode: str, dpi: int):
+    """Convert to .docx or .pptx. Does not launch Office, execute macros or use OCR."""
+    src, dest = Path(src), Path(dest)
+    kind = dest.suffix.lower()
+    if kind not in (".pptx", ".docx"):
+        raise ValueError("Expected a .pptx or .docx destination")
+    if mode not in ("editable", "faithful", "flow") or (mode == "flow" and kind != ".docx"):
+        raise ValueError("Modes: faithful, editable or flow (Word only)")
+    if dpi <= 0:
+        raise ValueError("DPI must be positive")
+    office = Document() if kind == ".docx" else Presentation()
+    with pdfium.PdfDocument(src) as doc:
+        if not len(doc):
+            raise ValueError("Empty PDF")
+        for idx in range(len(doc)):
+            page = doc[idx]
+            try:
+                lines, skipped = ([], 0) if mode == "faithful" else _extract(page, flow=mode == "flow", word=kind == ".docx")
+                if mode != "faithful" and (not lines or skipped):
+                    warnings.warn(f"Page {idx+1}: {len(lines)} editable lines, {skipped} unsupported text objects. "
+                                  "Review the result.", stacklevel=2)
+                image = None if mode == "flow" and lines else _render(page, dpi)
+                if kind == ".docx":
+                    _word(office, page, image, lines, mode == "flow", idx)
+                else:
+                    _slide(office, page, image, lines, idx)
+            finally:
+                page.close()
+    office.save(dest)

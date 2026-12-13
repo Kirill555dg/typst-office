@@ -1,0 +1,49 @@
+"""Local PDF review and delivery. Never changes the original or accepts a baseline automatically."""
+import argparse
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+
+def main(args=None):
+    cli = argparse.ArgumentParser(prog="pdf-proof", description="Сравнить PDF или подготовить копию для Office.")
+    sub = cli.add_subparsers(dest="command", required=True)
+    view = sub.add_parser("diff", help="сравнить два PDF")
+    view.add_argument("before", type=Path)
+    view.add_argument("after", type=Path)
+    view.add_argument("output", type=Path, help="новая папка для HTML, PNG и JSON")
+    view.add_argument("--threshold", type=int, default=0, help="допустимая разница канала RGB (0–255)")
+    export = sub.add_parser("export", help="выгрузить DOCX или PPTX")
+    export.add_argument("source", type=Path)
+    export.add_argument("dest", type=Path)
+    export.add_argument("--mode", choices=["editable", "faithful", "flow"], default="editable")
+    for cmd in (view, export):
+        cmd.add_argument("--dpi", type=int, default=144)
+    a = cli.parse_args(args)
+    try:
+        if a.command == "diff":
+            from .diff_pdf import compare
+            changed = compare(a.before, a.after, a.output, a.dpi, a.threshold)
+            info = json.loads((a.output / "report.json").read_text(encoding="utf-8"))
+            print(json.dumps(info["summary"], ensure_ascii=False))
+            print((a.output / "index.html").resolve())
+            return int(changed)
+        from .office import convert
+        if a.dest.exists() or a.dest.is_symlink():
+            raise FileExistsError(f"Файл уже существует. Выберите новое имя для {a.dest}.")
+        a.dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=a.dest.parent) as tmp:
+            out = Path(tmp) / a.dest.name
+            convert(a.source, out, a.mode, a.dpi)
+            # Same filesystem. Publish the entire file without a race to replace an existing document.
+            a.dest.hardlink_to(out)
+        print(a.dest.resolve())
+        return 0
+    except Exception as exc:
+        print(f"pdf-proof: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

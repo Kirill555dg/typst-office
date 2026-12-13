@@ -1,0 +1,11 @@
+title: PDF Proof
+href: index.md
+items:
+  - name: Первое сравнение
+    href: index.md
+  - name: Как читать различия
+    href: diff.md
+  - name: Приёмка в Git
+    href: review.md
+  - name: Word и PowerPoint
+    href: office.md

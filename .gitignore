@@ -1,0 +1,16 @@
+.venv/
+*.egg-info/
+__pycache__/
+dist/
+build/
+*.pdf
+*.pptx
+*.docx
+*.html
+*.png
+!.github/
+!docs/_images/*.png
+!docs/_files/*.pdf
+!docs/_files/*.docx
+!docs/_files/*.pptx
+.DS_Store
