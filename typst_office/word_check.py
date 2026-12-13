@@ -84,7 +84,7 @@ class _Styles:
         chain = self.chain(_val(props, "pStyle", self.default), "paragraph")
         return chain, self.layers(chain, "pPr", props)
 
-    def run_errors(self, chain, run, bold):
+    def run_errors(self, chain, run, bold, face="Times New Roman", size=14):
         direct = run.find(W + "rPr")
         character = self.chain(_val(direct, "rStyle"), "character")
         props = self.layers(chain + character, "rPr", None)
@@ -100,11 +100,11 @@ class _Styles:
         for slot in ("ascii", "hAnsi"):
             font = next((n for p in reversed(props) if (n := p.find(W + "rFonts")) is not None
                          and (W + slot in n.attrib or W + slot + "Theme" in n.attrib)), None)
-            if font is None or font.get(W + slot) != "Times New Roman":
-                faults.append("требуется Times New Roman")
+            if font is None or font.get(W + slot) != face or W + slot + "Theme" in font.attrib:
+                faults.append("требуется " + face)
                 break
-        if _attr(props, "sz") != "28":
-            faults.append("кегль должен быть 14 пт")
+        if _attr(props, "sz") != str(2 * size):
+            faults.append(f"кегль должен быть {size} пт")
         color = next((n for p in reversed(props) if (n := p.find(W + "color")) is not None), None)
         if color is not None and (color.get(W + "val") != "000000" or W + "themeColor" in color.attrib):
             faults.append("цвет должен быть чёрным")
@@ -231,6 +231,16 @@ def check_docx(path: Path, *, title_page=True):
         if key in SPECIAL:
             special[key] += 1
             stats["special"] += 1
+            if key not in {"GOSTForm", "GOSTFigure", "GOSTEquation"}:
+                size = 12 if key in {"GOSTCell", "GOSTCode", "GOSTNote", "GOSTFootnote"} else 14
+                face = "Courier New" if key == "GOSTCode" else "Times New Roman"
+                issues = {issue for run in runs for issue in styles.run_errors(chain, run, False, face, size)}
+                for issue in sorted(issues):
+                    errors.append(f"Абзац {i} ({key}). {issue}.")
+                lines = "240" if key in {"GOSTCaption", "GOSTCode", "GOSTFootnote"} else "360"
+                if (_attr(props, "spacing", "lineRule", "auto") != "auto" or
+                        _attr(props, "spacing", "line", "240") != lines):
+                    errors.append(f"Абзац {i} ({key}). Проверьте межстрочный интервал.")
             continue
         name = f"Абзац {i} ({key}). "
         role = next((k for node in reversed(chain)

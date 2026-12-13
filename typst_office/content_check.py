@@ -128,8 +128,65 @@ def check_render(docx: Path, pdf: Path, *, form_pages: int = 0):
                               "Текст изменён, пропущен или нарушен порядок.")
                 break
             cursor = found + len(part)
+    _check_data_rows(docx, joined, stats, errors, warnings)
     if not stats["paragraphs"]:
         errors.append("В документе нет проверяемых абзацев.")
     if stats["inline_exceptions"]:
         warnings.append("Отдельно сверьте математические выражения и сноски.")
     return {"errors": errors, "warnings": warnings, "stats": stats}
+
+
+def _check_data_rows(docx, joined, stats, errors, warnings):
+    """Check compact rows in logical order. Wrapped cells may interleave in a PDF."""
+    from docx import Document
+    stats["data_rows"] = 0
+    position = 0
+    for i, table in enumerate(Document(docx).tables, 1):
+        for j, row in enumerate(table.rows, 1):
+            if row._tr.xpath(".//w:tblHeader"):
+                continue
+            cells = row.cells
+            if not all(p.style.name == "GOSTCell" for cell in cells for p in cell.paragraphs):
+                continue
+            values = [_clean(cell.text) for cell in cells]
+            if not all(values) or max(map(len, values)) > 16:
+                warnings.append(f"Таблица {i}, строка {j}. Проверьте длинные или пустые ячейки вручную.")
+                continue
+            key = "".join(values)
+            stats["data_rows"] += 1
+            start = joined.find(key, position)
+            if start == -1:
+                errors.append(f"Таблица {i}, строка {j}. Проверьте текст, переносы и порядок ячеек в PDF.")
+            else:
+                position = start + len(key)
+
+
+def check_slides(pptx, pdf):
+    """Check text on its own slide, ignoring changes in line wrapping."""
+    from pptx import Presentation
+    deck = Presentation(pptx)
+    errors = []
+    stats = {"slides": len(deck.slides), "paragraphs": 0, "missing": 0}
+    with pdfium.PdfDocument(pdf) as native:
+        if len(native) != len(deck.slides):
+            errors.append("Изменилось число слайдов.")
+        for i, slide in enumerate(deck.slides):
+            if i >= len(native):
+                break
+            with closing(native[i]) as page, closing(page.get_textpage()) as txt:
+                sheet = _clean(txt.get_text_bounded())
+                if (abs(page.get_width() - deck.slide_width.pt) > 1 or
+                        abs(page.get_height() - deck.slide_height.pt) > 1):
+                    errors.append(f"Слайд {i+1}. Изменился размер слайда.")
+            for j, shape in enumerate(slide.shapes, 1):
+                if not shape.has_text_frame:
+                    continue
+                for p in shape.text_frame.paragraphs:
+                    fragment = _clean(p.text)
+                    if not fragment:
+                        continue
+                    stats["paragraphs"] += 1
+                    if fragment not in sheet:
+                        stats["missing"] += 1
+                        errors.append(f"Слайд {i+1}, блок {j}. Не найден текст из PPTX.")
+    return {"stats": stats, "errors": errors, "warnings": []}

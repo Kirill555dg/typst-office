@@ -97,10 +97,11 @@ def build(src, kind, output, *, root=None, inputs=(), form_pages=0, engine="libr
             if kind != "pptx":
                 from .content_check import check_render
                 content = check_render(docx, rendered, form_pages=form_pages)
-                proof["content"] = content
-                result["errors"].extend(f"{name}: {error}" for error in content["errors"])
-            elif proof["summary"]["added"] or proof["summary"]["removed"]:
-                result["errors"].append(f"{name}: изменилось число слайдов.")
+            else:
+                from .content_check import check_slides
+                content = check_slides(target, rendered)
+            proof["content"] = content
+            result["errors"].extend(f"{name}: {error}" for error in content["errors"])
         (dest / "checks.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n",
                                            encoding="utf-8")
         if output.exists() or output.is_symlink():

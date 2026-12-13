@@ -47,6 +47,8 @@ def fixture():
     for i in range(1, 5):
         h = doc.styles[f"Heading {i}"]
         h.font.name, h.font.size = normal.font.name, Pt(14)
+        for slot in ("asciiTheme", "hAnsiTheme"):
+            h.element.rPr.rFonts.attrib.pop(qn("w:" + slot), None)
         h.font.color.rgb = RGBColor(0, 0, 0)
         h.font.bold = i <= 2
         h.paragraph_format.alignment = Align.LEFT
@@ -66,6 +68,11 @@ class TestWordCheck(unittest.TestCase):
     def audit(self, **options):
         self.doc.save(self.dest)
         return check_docx(self.dest, **options)
+
+    def test_theme_can_override_named_font(self):
+        heading = self.doc.styles["Heading 2"]
+        heading.element.rPr.rFonts.set(qn("w:asciiTheme"), "majorHAnsi")
+        self.assertTrue(any("Times New Roman" in x for x in self.audit()["errors"]))
 
     def test_inheritance_and_heading_roles(self):
         report = self.audit()
