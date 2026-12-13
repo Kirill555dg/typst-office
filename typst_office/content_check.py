@@ -139,13 +139,32 @@ def check_render(docx: Path, pdf: Path, *, form_pages: int = 0):
 def _check_data_rows(docx, joined, stats, errors, warnings):
     """Check compact rows in logical order. Wrapped cells may interleave in a PDF."""
     from docx import Document
+    from docx.table import _Cell
     stats["data_rows"] = 0
     position = 0
     for i, table in enumerate(Document(docx).tables, 1):
+        active = set()
         for j, row in enumerate(table.rows, 1):
             if row._tr.xpath(".//w:tblHeader"):
+                active.clear()
                 continue
-            cells = row.cells
+            # row.cells repeats the origin cell for every vertical continuation.
+            # Check the physical cells so an omitted value or broken merge is visible.
+            cells = []
+            following = set()
+            for col, tc in enumerate(row._tr.tc_lst):
+                cell = _Cell(tc, table)
+                if tc.vMerge is not None:
+                    following.add(col)
+                if tc.vMerge == "continue":
+                    if col not in active or cell.text.strip():
+                        errors.append(f"Таблица {i}, строка {j}, столбец {col+1}. "
+                                      "Некорректное продолжение объединённой ячейки.")
+                else:
+                    cells.append(cell)
+            active = following
+            if not cells:
+                continue
             if not all(p.style.name == "GOSTCell" for cell in cells for p in cell.paragraphs):
                 continue
             values = [_clean(cell.text) for cell in cells]

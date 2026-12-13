@@ -1,3 +1,5 @@
+#set document(title: "Проверка измерений", author: "Автор примера",
+  description: "Результаты серии", keywords: ("контроль", "запросы"))
 // Только для проверки движка, без макета конкретного университета.
 #set page(width: 960pt, height: 540pt, margin: 55pt)
 #set text(size: 29pt, lang: "ru", font: "Libertinus Serif", fill: rgb("#173153"))

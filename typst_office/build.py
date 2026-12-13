@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import shutil
 import subprocess as sp
 from tempfile import TemporaryDirectory
 import time
 
 from pptx import Presentation
+from pypdf import PdfReader
+from .metadata import finalize, from_pdf, render_warnings
 from .roundtrip import _digest, executable, _proof, _render
 from .office import convert
 from .word_native import generate
@@ -77,22 +78,27 @@ def build(src, kind, output, *, root=None, inputs=(), form_pages=0, engine="libr
         eq = compile_typst(src, root, pdf, inputs, kind != "pptx")
         target = dest / ("export." + kind)
         if kind == "pptx":
-            convert(pdf, target, "editable", dpi)
+            audit = convert(pdf, target, "editable", dpi)
             checks = _slides(target)
         else:
             docx = dest / "export.docx"
             checks = generate(pdf, docx, eq, form_pages, breaks)
+            audit = checks.pop("metadata")
             if kind == "odt":
                 to_odt(docx, target, executable())
-                checks["warnings"].append("Профиль проверен в промежуточном DOCX. В ODT проверено наличие абзацев.")
+                audit = finalize(target, from_pdf(PdfReader(pdf)))
+                checks["warnings"].append("Профиль проверен в промежуточном DOCX. В ODT проверены свойства и наличие абзацев.")
         result = {"source": src.name, "reference_sha256": _digest(pdf), "office": target.name,
                   "office_sha256": _digest(target), "typst": _run("typst", "--version").decode().strip(),
-                  "structure": checks, "renderings": {}, "dpi": dpi, "errors": list(checks["errors"])}
+                  "structure": checks, "metadata": audit, "renderings": {}, "dpi": dpi, "errors": list(checks["errors"])}
         engines = ("libreoffice", "microsoft") if engine == "both" else (() if engine == "none" else (engine,))
+        if engines:
+            original = from_pdf(PdfReader(pdf))
         for name in engines:
             rendered, version = render(target, name)
             proof = _proof(pdf, rendered, dest / ("review-" + name), dpi)
             proof["engine"] = version
+            proof["metadata_warnings"] = render_warnings(original, rendered)
             result["renderings"][name] = proof
             if kind != "pptx":
                 from .content_check import check_render
@@ -100,6 +106,10 @@ def build(src, kind, output, *, root=None, inputs=(), form_pages=0, engine="libr
             else:
                 from .content_check import check_slides
                 content = check_slides(target, rendered)
+            if kind != "pptx" and proof.get("before_pages") != proof.get("after_pages"):
+                content.setdefault("warnings", []).append(
+                    f"В эталоне страниц: {proof['before_pages']}, после экспорта: {proof['after_pages']}. "
+                    "Проверьте переносы, продолжения таблиц и оглавление.")
             proof["content"] = content
             result["errors"].extend(f"{name}: {error}" for error in content["errors"])
         (dest / "checks.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n",

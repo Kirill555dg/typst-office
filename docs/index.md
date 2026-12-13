@@ -8,9 +8,10 @@
 Эталонный PDF для проверки собирает компилятор Typst.
 
 ```sh
-uv tool install git+https://github.com/Kirill555dg/typst-office.git@v0.3.1
+uv tool install git+https://github.com/Kirill555dg/typst-office.git@v0.4.0
 typst-office build main.typ docx review --root . --form-pages 2
 typst-office build slides.typ pptx talk --root .
+typst-office check-metadata review/export.docx --reference review/reference.pdf
 ```
 
 Установите [uv](https://docs.astral.sh/uv/), Typst, шрифты проекта и LibreOffice.
@@ -18,6 +19,8 @@ typst-office build slides.typ pptx talk --root .
 Параметр `--form-pages 2` нужен для примера с двумя начальными бланками.
 Для других документов проверьте их количество.
 См. [инструкцию и ограничения](native.md).
+
+[Проверка свойств и языков](native.md#metadata) сверяет готовый файл с эталонным PDF.
 
 ## Что считать результатом
 

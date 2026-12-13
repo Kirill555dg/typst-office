@@ -8,6 +8,8 @@ import tempfile
 
 def main(args=None):
     cli = argparse.ArgumentParser(prog="typst-office", description="Собрать редактируемый документ из Typst и проверить его в Office.")
+    from importlib.metadata import version
+    cli.add_argument("--version", action="version", version="%(prog)s " + version("typst-office"))
     sub = cli.add_subparsers(dest="command", required=True)
     create = sub.add_parser("build", help="собрать .typ в редактируемый документ и проверить вёрстку")
     create.add_argument("source", type=Path)
@@ -22,6 +24,9 @@ def main(args=None):
     inspect = sub.add_parser("check-docx", help="проверить абзацы, шрифты и поля в документе Word")
     inspect.add_argument("document", type=Path)
     inspect.add_argument("--no-title", action="store_true", help="документ без титульного листа")
+    properties = sub.add_parser("check-metadata", help="сверить свойства DOCX, ODT или PPTX с эталонным PDF")
+    properties.add_argument("document", type=Path)
+    properties.add_argument("--reference", type=Path, required=True, help="исходный PDF этой сборки")
     view = sub.add_parser("diff", help="сравнить два PDF")
     view.add_argument("before", type=Path)
     view.add_argument("after", type=Path)
@@ -42,6 +47,12 @@ def main(args=None):
         cmd.add_argument("--dpi", type=int, default=144)
     a = cli.parse_args(args)
     try:
+        if a.command == "check-metadata":
+            from pypdf import PdfReader
+            from .metadata import from_pdf, verify
+            audit = verify(a.document, from_pdf(PdfReader(a.reference)))
+            print(json.dumps(audit, ensure_ascii=False, indent=2))
+            return int(bool(audit["errors"]))
         if a.command == "check-docx":
             from .word_check import check_docx
             checks = check_docx(a.document, title_page=not a.no_title)
@@ -62,6 +73,8 @@ def main(args=None):
             print(json.dumps(report["structure"]["stats"], ensure_ascii=False))
             for info in report["renderings"].values():
                 print(info["engine"], "·", info["review"])
+                for warn in info.get("metadata_warnings", []):
+                    print(info["engine"], "·", warn, file=sys.stderr)
                 for warn in info.get("content", {}).get("warnings", []):
                     print(warn, file=sys.stderr)
             for msg in report["structure"]["warnings"] + report["errors"]:
@@ -81,6 +94,8 @@ def main(args=None):
                 if key in data:
                     print(key, json.dumps(data[key]["summary"]))
                     print((a.output / data[key]["review"]).resolve())
+                    for warn in data[key].get("metadata_warnings", []):
+                        print(warn, file=sys.stderr)
             return int(not data["accepted"])
         from .office import convert
         if a.dest.exists() or a.dest.is_symlink():

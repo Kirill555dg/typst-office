@@ -1,3 +1,5 @@
+#set document(title: "Проверка измерений", author: "Автор примера",
+  description: "Результаты серии", keywords: ("контроль", "запросы"))
 // Небольшой пример преобразования. Для отчёта используйте применимый профиль.
 #set page(paper: "a4", margin: (left: 30mm, right: 15mm, top: 20mm, bottom: 20mm),
   numbering: "1", number-align: center + bottom)

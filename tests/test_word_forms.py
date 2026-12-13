@@ -1,5 +1,7 @@
 """Small programmatic form fixtures. No proprietary artwork or real names."""
 from pathlib import Path
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -12,7 +14,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, Num
 from typst_office.word_forms import append_form
 
 
-def _form(path, *, full_image=False, blank=False, rotate=False):
+def _form(path, *, full_image=False, blank=False, rotate=False, wrappers=()):
     writer = PdfWriter()
     font = DictionaryObject({
         NameObject("/Type"): NameObject("/Font"),
@@ -50,6 +52,18 @@ def _form(path, *, full_image=False, blank=False, rotate=False):
                 b"BT /F 14 Tf 312 30 Td (2) Tj ET\n"
             ))
         )
+        for matrix in wrappers:
+            content.update({
+                NameObject("/Type"): NameObject("/XObject"),
+                NameObject("/Subtype"): NameObject("/Form"),
+                NameObject("/BBox"): page.mediabox,
+                NameObject("/Resources"): page[NameObject("/Resources")],
+            })
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/XObject"): DictionaryObject({NameObject("/Sheet"): writer._add_object(content)}),
+            })
+            content = DecodedStreamObject()
+            content.set_data(b"q " + matrix + b" cm /Sheet Do Q")
         page[NameObject("/Contents")] = writer._add_object(content)
     writer.write(str(path))
 
@@ -87,6 +101,57 @@ class TestWordForms(unittest.TestCase):
         self.assertEqual(rows[1].runs[0].font.size.pt, 14)
         self.assertEqual(rows[2].text.split(), ["Supervisor", "Reviewer"])
         self.assertNotIn("2", "".join(p.text for p in rows))
+
+    def test_nested_transforms_apply_once_to_text_image_and_rules(self):
+        # The inner offset is scaled by the outer form. The outer offset is not.
+        _form(self.pdf, wrappers=(b"1 0 0 1 32 12", b"0.8 0 0 0.8 60 6"))
+        append_form(self.doc, self.pdf, 0)
+        left = self.doc.sections[0].left_margin.pt
+        emblem, title, signature = self.doc.paragraphs
+        self.assertAlmostEqual(self.doc.inline_shapes[0].width.pt, 48 * .8, places=1)
+        self.assertAlmostEqual(emblem.paragraph_format.left_indent.pt + left,
+                               (295 + 32) * .8 + 60, places=1)
+        self.assertAlmostEqual(emblem.paragraph_format.space_before.pt,
+                               841.89 - (758 + 12) * .8 - 6 - self.doc.sections[0].top_margin.pt,
+                               places=1)
+        self.assertEqual(title.text, "Study")
+        self.assertAlmostEqual(title.paragraph_format.left_indent.pt + left,
+                               (310 + 32) * .8 + 60, places=1)
+        self.assertEqual(title.runs[0].font.size.pt, 11)
+        leaders = signature._p.xpath('.//w:tab[@w:leader="underscore"]/@w:pos')
+        self.assertEqual(len(leaders), 1)
+        self.assertAlmostEqual(int(leaders[0]) / 20 + left, (392.5 + 32) * .8 + 60, places=1)
+
+    @unittest.skipUnless(shutil.which("typst"), "Typst not installed")
+    def test_typst_embedded_page_and_untransformed_sibling(self):
+        _form(self.pdf)
+        source = self.pdf.with_name("demo.typ")
+        source.write_text(
+            '#set page(paper: "a4", margin: 0pt)\n'
+            '#place(top + left, dx: 5mm, dy: 6mm, image("form.pdf", width: 200mm))\n'
+            '#place(top + left, dx: 100pt, dy: 455pt, text(14pt, [Direct]))',
+            encoding="utf-8")
+        subprocess.run(["typst", "compile", str(source)], check=True, timeout=30)
+        append_form(self.doc, source.with_suffix(".pdf"), 0)
+        self.doc.save(self.path)
+        result = Document(self.path)
+        _, title, signature, direct = result.paragraphs
+        self.assertEqual(title.text, "Study")
+        self.assertEqual(title.runs[0].font.size.pt, 13.5)
+        self.assertEqual(signature.text.split(), ["Supervisor", "Reviewer"])
+        self.assertAlmostEqual(result.inline_shapes[0].height.pt, 48 * 200 / 210, places=1)
+        self.assertEqual(direct.text, "Direct")
+        self.assertEqual(direct.runs[0].font.size.pt, 14)
+        self.assertAlmostEqual(direct.paragraph_format.left_indent.pt + result.sections[0].left_margin.pt,
+                               100, places=1)
+
+    def test_rejects_rotated_reflected_skewed_and_stretched_forms(self):
+        for matrix in (b"0 1 -1 0 595 0", b"-1 0 0 1 595 0", b"1 0 .1 1 0 0", b".9 0 0 1 0 0"):
+            with self.subTest(matrix=matrix):
+                _form(self.pdf, wrappers=(matrix,))
+                with self.assertRaisesRegex(ValueError, "пропорциональный масштаб"):
+                    append_form(self.doc, self.pdf, 0)
+                self.assertEqual(self.doc.paragraphs, [])
 
     def test_unusable_sheets_are_not_rendered_as_page_backgrounds(self):
         for option in ("blank", "full_image", "rotate"):

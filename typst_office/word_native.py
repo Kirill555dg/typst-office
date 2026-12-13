@@ -13,24 +13,41 @@ from docx.opc.packuri import PackURI
 from docx.oxml.ns import qn
 from docx.shared import Mm, Pt
 
-from .native_tags import Tagged, Node, Piece, combine
+from .native_tags import Tagged, Node, Piece, text_runs
 from .word_forms import append_form
 from .word_layout import create, element, field
 from .word_math import omml
 from .word_check import check_docx
+from .metadata import finalize, drop_template_preview
 
 
-def _link(p, label, target):
-    if not target:
-        return p.add_run(label)
-    node = element("hyperlink")
-    if isinstance(target, str):
+def _write(p, runs, target=None, *, compact_url=False, title=None):
+    """Keep language spans editable, including within a single hyperlink."""
+    node = element("hyperlink") if target else None
+    if isinstance(target, str) and target:
         rid = p.part.relate_to(target, RELATIONSHIP_TYPE.HYPERLINK, is_external=True)
         node.set(qn("r:id"), rid)
-    else:
+    elif target:
         node.set(qn("w:anchor"), f"part{target[0]}")
-    node.append(p.add_run(label)._r)
-    p._p.append(node)
+    for i, (text, language) in enumerate(runs):
+        if i == 0:
+            text = text.lstrip()
+        if i == len(runs)-1:
+            text = text.rstrip()
+        if compact_url:
+            text = text.replace(" ", "")
+        if title is not None:
+            # The appendix title replaces one space with a single line break.
+            text, title = title[:len(text)], title[len(text):]
+        if not text:
+            continue
+        run = p.add_run(text)
+        if language:
+            run._r.get_or_add_rPr().append(element("lang", val=language))
+        if node is not None:
+            node.append(run._r)
+    if node is not None:
+        p._p.append(node)
 
 
 def _bookmark(p, i):
@@ -59,7 +76,7 @@ def _row(t, values, *, header=False, terms=False):
     props.append(element("cantSplit"))
     if header:
         props.append(element("tblHeader"))
-    for j, (cell, text) in enumerate(zip(row.cells, values, strict=True)):
+    for j, (cell, value) in enumerate(zip(row.cells, values, strict=True)):
         cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP if terms else WD_CELL_VERTICAL_ALIGNMENT.CENTER
         p = cell.paragraphs[0]
         p.style = "GOSTTerm" if terms else "GOSTCell"
@@ -69,17 +86,59 @@ def _row(t, values, *, header=False, terms=False):
             p.paragraph_format.left_indent = Mm(6)
             p.paragraph_format.first_line_indent = Mm(-6)
             p.paragraph_format.tab_stops.add_tab_stop(Mm(6))
-            text = re.sub(r"^—\s*", "—\t", text)
-        p.add_run(text)
+            value = re.sub(r"^—\s*", "—\t", value)
+        if isinstance(value, Node):
+            _write(p, list(text_runs(value.pieces)))
+        else:
+            p.add_run(value)
+    return row
+
+
+def _table_rows(rows, where):
+    """Expand Typst's sparse TRs into Word grid slots, without duplicating text."""
+    if not rows or not rows[0].children:
+        raise ValueError(f"{where}. Пустая таблица.")
+    remaining = [0] * len(rows[0].children)
+    for i, row in enumerate(rows):
+        cells = iter(row.children)
+        header = bool(row.children) and all(c.kind == "TH" for c in row.children)
+        values, merges = [], {}
+        location = f"{where}, строка {i+1}"
+        for j, left in enumerate(remaining):
+            if left:
+                if header:
+                    raise ValueError(f"{location}. Объединение пересекает границу шапки.")
+                values.append("")
+                remaining[j] -= 1
+                merges[j] = "continue"
+                continue
+            cell = next(cells, None)
+            if cell is None:
+                raise ValueError(f"{location}. Недостаточно ячеек.")
+            if cell.attrs.get("/ColSpan", 1) != 1:
+                raise ValueError(f"{location}. Не поддержано объединение столбцов.")
+            span = cell.attrs.get("/RowSpan", 1)
+            if not isinstance(span, int) or not 1 <= span <= len(rows)-i:
+                raise ValueError(f"{location}. Некорректная высота объединения.")
+            if span > 1:
+                if header:
+                    raise ValueError(f"{location}. Не поддержано объединение строк в шапке.")
+                remaining[j] = span - 1
+                merges[j] = "restart"
+            values.append(cell)
+        if next(cells, None) is not None:
+            raise ValueError(f"{location}. Лишние ячейки или пересечение объединений.")
+        yield values, header, merges
 
 
 class _Report:
     def __init__(self, path, equations, form_pages, breaks):
+        self.table_number = 0
         self.breaks = {k: set(v) for k, v in (breaks or {}).items()}
         self.source = Tagged(path)
         if not 0 <= form_pages < len(self.source.sizes):
             raise ValueError("Укажите фактическое число начальных листов бланков.")
-        self.doc = create(form_pages > 0)
+        self.doc = create(form_pages > 0, language=self.source.metadata.language)
         self.warnings = []
         self.equations = {}
         self.notes = None
@@ -179,8 +238,10 @@ class _Report:
     def inline(self, p, block):
         last = ""
         waiting = []
-        def emit(text, node=None):
+        def emit(pieces, node=None):
             nonlocal last
+            runs = list(text_runs(pieces))
+            text = "".join(t for t, _ in runs)
             value = text.strip()
             if not value:
                 return
@@ -191,25 +252,24 @@ class _Report:
             if node and node.kind == "Formula":
                 self.math(p, node)
             elif node and node.kind == "Link":
-                if isinstance(node.target, str) and value.replace(" ", "") == node.target:
-                    value = node.target
-                _link(p, value, self.target(node))
+                url = isinstance(node.target, str) and value.replace(" ", "") == node.target
+                _write(p, runs, self.target(node), compact_url=url)
             else:
-                p.add_run(value)
+                _write(p, runs)
             last = text
         for child in block.children:
             if isinstance(child, Piece):
                 waiting.append(child)
             elif child.kind in ("Link", "Formula", "Note", "Lbl"):
-                emit(combine(waiting))
+                emit(waiting)
                 waiting.clear()
                 if child.kind == "Note":
                     self.footnote(p, child)
                 elif child.kind != "Lbl":
-                    emit(combine(child.pieces), child)
+                    emit(child.pieces, child)
             else:
                 waiting.extend(child.pieces)
-        emit(combine(waiting))
+        emit(waiting)
 
     def outline(self, block):
         label, number = block.children
@@ -219,7 +279,7 @@ class _Report:
         pf.left_indent = Pt(max(0, label.pieces[0].box[0] - 86))
         pf.keep_together = True
         target = self.target(next(number.walk("Link")))
-        _link(p, label.text.rstrip(". "), target)
+        _write(p, [(label.text.rstrip(". "), None)], target)
         p.add_run("\t")
         if target:
             field(p, f"PAGEREF part{target[0]} \\h", number.text)
@@ -228,31 +288,29 @@ class _Report:
         return p
 
     def table(self, block):
+        self.table_number += 1
         rows = list(block.walk("TR"))
-        if not rows:
-            raise ValueError("Пустая таблица.")
-        data = [[c.text for c in row.children] for row in rows]
-        if any(c.attrs.get("/RowSpan", 1) != 1 for row in rows for c in row.children):
-            raise ValueError("Сложные объединения строк требуют ручной проверки.")
-        caption = None
-        label = None
+        caption = label = None
         explicit = next((c for c in block.children if isinstance(c, Node) and c.kind == "Caption"), None)
+        first = rows[0].children if rows else []
         if explicit and explicit.text:
-            caption = self.doc.add_paragraph(explicit.text, "GOSTCaption")
+            caption = self.doc.add_paragraph(style="GOSTCaption")
+            _write(caption, list(text_runs(explicit.pieces)))
+        elif (len(first) == 1 and first[0].attrs.get("/RowSpan", 1) == 1
+              and first[0].text.startswith(("Таблица ", "Листинг "))):
+            caption = self.doc.add_paragraph(style="GOSTCaption")
+            _write(caption, list(text_runs(first[0].pieces)))
+            rows.pop(0)
+        if caption:
             caption.paragraph_format.keep_with_next = True
             match = re.match(r"Таблица\s+([0-9А-ЯЁ.]+)", caption.text)
             if match:
                 label = match[1].rstrip(".")
-        elif len(data[0]) == 1 and data[0][0].startswith(("Таблица ", "Листинг ")):
-            caption = self.doc.add_paragraph(data.pop(0)[0], "GOSTCaption")
-            caption.paragraph_format.keep_with_next = True
-            match = re.match(r"Таблица\s+([0-9А-ЯЁ.]+)", caption.text)
-            if match:
-                label = match[1]
-            rows.pop(0)
-        if not rows or len(set(map(len, data))) != 1:
-            raise ValueError("Таблица с неодинаковым числом ячеек требует ручной проверки.")
-        n = len(data[0])
+        where = f"Таблица {label or self.table_number}, с. {block.page+1}"
+        if any(node is not block for node in block.walk("Table")):
+            raise ValueError(f"{where}. Вложенные таблицы не поддерживаются.")
+        grid = list(_table_rows(rows, where))
+        data = [[x.text if isinstance(x, Node) else x for x in values] for values, _, _ in grid]
         # Approximate the original column balance from the header and cell text.
         weights = [max(7, min(22, max(len(x) for x in col))) ** .6 for col in zip(*data)]
         widths = [165 * x / sum(weights) for x in weights]
@@ -260,15 +318,17 @@ class _Report:
         cuts = self.breaks.pop(label, set()) if label else set()
         headers = []
         count = 0
-        if not cuts and len({r.page for r in rows}) > 1:
-            self.warnings.append(f"Таблица {label or ''} занимает несколько листов. "
+        if not cuts and len({r.page for r in rows if r.page >= 0}) > 1:
+            self.warnings.append(f"{where}. Таблица занимает несколько листов. "
                                  "Проверьте продолжение и задайте границы через --table-break.")
-        for row, values in zip(rows, data):
-            if all(c.kind == "TH" for c in row.children):
+        for values, header, merges in grid:
+            if header:
                 headers.append(values)
                 _row(t, values, header=True)
                 continue
             if count in cuts:
+                if "continue" in merges.values():
+                    raise ValueError(f"{where}. Разрыв после строки данных {count} пересекает объединение.")
                 cuts.remove(count)
                 title = self.doc.add_paragraph("Продолжение таблицы " + label, "GOSTCaption")
                 title.paragraph_format.page_break_before = True
@@ -276,10 +336,12 @@ class _Report:
                 t = _grid(self.doc, widths, True)
                 for header in headers:
                     _row(t, header, header=True)
-            _row(t, values)
+            row = _row(t, values)
+            for col, mode in merges.items():
+                row._tr.tc_lst[col].vMerge = mode
             count += 1
         if cuts:
-            raise ValueError(f"Нет строки после указанной границы таблицы {label}.")
+            raise ValueError(f"{where}. Нет строки после указанной границы.")
         return caption or t.cell(0, 0).paragraphs[0]
 
     def _note(self, i):
@@ -298,7 +360,8 @@ class _Report:
             structural = kind == "H1" and not re.match(r"^\d+\s", block.text)
             style = "GOSTSection" if structural else "Heading " + kind[1:]
             title = re.sub(r"^(ПРИЛОЖЕНИЕ [А-ЯЁ]) ", r"\1\n", block.text)
-            p = self.doc.add_paragraph(title, style)
+            p = self.doc.add_paragraph(style=style)
+            _write(p, list(text_runs(block.pieces)), title=title)
             if not self.doc.tables and len(self.doc.paragraphs) == 1:
                 p.paragraph_format.page_break_before = False
             return p
@@ -354,7 +417,8 @@ class _Report:
                 rows = [line.text for line in code.walk("P")] or [code.text]
                 p = self.doc.add_paragraph("\n".join(rows), "GOSTCode")
             if caption:
-                cap = self.doc.add_paragraph(caption.text, "GOSTCaption")
+                cap = self.doc.add_paragraph(style="GOSTCaption")
+                _write(cap, list(text_runs(caption.pieces)))
                 cap.alignment = Align.CENTER
                 p.paragraph_format.keep_with_next = True
             return p
@@ -374,6 +438,7 @@ class _Report:
                     self.doc.paragraphs[-1].paragraph_format.keep_with_next = True
         if self.breaks:
             raise ValueError("Не найдена таблица " + ", ".join(self.breaks))
+        drop_template_preview(self.doc)
         self.doc.save(output)
 
 
@@ -381,7 +446,9 @@ def generate(pdf: Path, destination: Path, equations, form_pages=0, breaks=None)
     """Only call with the PDF and resolved equations of the same compilation."""
     report = _Report(pdf, equations, form_pages, breaks)
     report.save(destination)
+    audit = finalize(destination, report.source.metadata)
     result = check_docx(destination, title_page=bool(form_pages))
+    result["metadata"] = audit
     result["warnings"].extend(report.warnings)
     result["stats"]["equations"] = sum(x is not None for x in report.equations.values())
     result["stats"]["formula_images"] = sum(x is None for x in report.equations.values())

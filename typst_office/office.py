@@ -25,6 +25,8 @@ from pptx.enum.text import MSO_AUTO_SIZE, MSO_ANCHOR
 from pptx.util import Pt as PptPt
 
 from .odt import Odt
+from .metadata import finalize, from_pdf, drop_template_preview
+from .language import page_languages
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,7 @@ class Style:
     bold: bool
     italic: bool
     rgb: tuple[int, int, int]
+    language: str = ""
 
 
 @dataclass
@@ -92,7 +95,7 @@ def _match_gaps(line, gaps):
     return tuple(result) if any(result) else ()
 
 
-def _extract(page, *, flow=False, word=False):
+def _extract(page, *, flow=False, word=False, languages=None):
     """Deactivate only the glyphs actually replaced. Source bytes are never saved."""
     spans = []
     skipped = 0
@@ -135,8 +138,9 @@ def _extract(page, *, flow=False, word=False):
                 continue
             if "math" in name:
                 face = "Cambria Math"
+            lang = (languages or {}).get(pdf.FPDFPageObj_GetMarkedContentID(obj), "")
             style = Style(face, size, font.get_weight() >= 600 or "bold" in name,
-                          "italic" in name or "oblique" in name, tuple(v.value for v in rgba[:3]))
+                          "italic" in name or "oblique" in name, tuple(v.value for v in rgba[:3]), lang)
             # A substituted family (e.g. Chrom Fixed OTF) can hide a PDF
             # BaseFont of Courier. Keep the same spacing policy on headless hosts.
             mono = any(mark in name or mark in face.lower() for mark in ("mono", "courier"))
@@ -219,6 +223,14 @@ def _font(run, style, *, ppt=False, scale=1):
     f.bold, f.italic = style.bold, style.italic
     f.size = (PptPt if ppt else Pt)(style.size * scale)
     f.color.rgb = (PptRGB if ppt else RGBColor)(*style.rgb)
+    if style.language:
+        props = run._r.get_or_add_rPr()
+        if ppt:
+            props.set("lang", style.language)
+        else:
+            lang = OxmlElement("w:lang")
+            lang.set(qn("w:val"), style.language)
+            props.append(lang)
 
 
 def _paragraph(p, height):
@@ -419,15 +431,18 @@ def convert(src: Path, dest: Path, mode: str, dpi: int):
         raise ValueError("DPI must be positive")
     office = formats[kind]()
     with src.open("rb") as stream, pdfium.PdfDocument(src) as doc:
+        reader = PdfReader(stream)
+        meta = from_pdf(reader)
+        languages = page_languages(reader) if mode != "faithful" else None
         if mode == "faithful":
             doc.init_forms()
-            reader = PdfReader(stream)
         if not len(doc):
             raise ValueError("Empty PDF")
         for idx in range(len(doc)):
             page = doc[idx]
             try:
-                lines, skipped = ([], 0) if mode == "faithful" else _extract(page, flow=mode == "flow", word=kind == ".docx")
+                lines, skipped = ([], 0) if mode == "faithful" else _extract(
+                    page, flow=mode == "flow", word=kind == ".docx", languages=languages[idx])
                 if mode != "faithful" and (not lines or skipped):
                     warnings.warn(f"Page {idx+1}: {len(lines)} editable lines, {skipped} unsupported text objects. "
                                   "Review the result.", stacklevel=2)
@@ -450,4 +465,7 @@ def convert(src: Path, dest: Path, mode: str, dpi: int):
                     _slide(office, w, h, image, lines, idx, guard)
             finally:
                 page.close()
+    if kind != ".odt":
+        drop_template_preview(office)
     office.save(dest)
+    return finalize(dest, meta)

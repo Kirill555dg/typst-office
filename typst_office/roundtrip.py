@@ -14,6 +14,7 @@ from pypdf.generic import RectangleObject
 
 from .diff_pdf import compare
 from .office import convert
+from .metadata import from_pdf, render_warnings
 
 
 def executable():
@@ -52,6 +53,7 @@ def _proof(source, result, folder, dpi):
     report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
     return {
         "file": result.name, "sha256": _digest(result),
+        "before_pages": report["before"]["pages"], "after_pages": report["after"]["pages"],
         "review": folder.name + "/index.html",
         "equal": not report["changed"],
         "same_raster": all(p["before_px"] == p["after_px"] and p["changed_pixels"] == 0
@@ -94,15 +96,16 @@ def roundtrip(source: Path, kind: str, output: Path, mode="faithful", dpi=144, r
         pdf = dest / "input.pdf"
         shutil.copyfile(source, pdf)
         office = dest / ("export." + kind)
-        convert(pdf, office, mode, dpi)
+        audit = convert(pdf, office, mode, dpi)
         raw = _render(office, binary)
         direct = _proof(pdf, raw, dest / "review", dpi)
+        direct["metadata_warnings"] = render_warnings(from_pdf(PdfReader(pdf)), raw)
         data = {
             "schema_version": 1, "source": source.name, "source_sha256": _digest(pdf),
             "office": office.name, "office_sha256": _digest(office), "mode": mode,
             "dpi": dpi, "threshold": 0, "renderer": "pypdfium2 " + version("pypdfium2"),
             "libreoffice": sp.check_output([binary, "--version"], text=True, timeout=30).strip(),
-            "raw": direct, "restore_paper_requested": restore_paper, "accepted": direct["equal"],
+            "metadata": audit, "raw": direct, "restore_paper_requested": restore_paper, "accepted": direct["equal"],
         }
         if restore_paper and direct["same_raster"] and not direct["equal"]:
             fixed = dest / "restored.pdf"

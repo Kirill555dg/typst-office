@@ -14,12 +14,16 @@ from pypdf import PdfReader
 import pypdfium2 as pdfium
 import pypdfium2.raw as raw
 
+from .language import page_languages
+from .metadata import from_pdf
+
 
 @dataclass
 class Piece:
     page: int
     box: tuple
     text: str
+    language: str | None = None
 
 
 @dataclass
@@ -56,10 +60,15 @@ class Node:
 
 
 def combine(spans):
+    return "".join(text for text, _ in text_runs(spans))
+
+
+def text_runs(spans):
     """PDFium codes a discretionary line-end hyphen as STX. Keep lexical hyphens."""
     result = []
     last = None
     joined = False
+    language = None
     for span in spans:
         text = span.text
         if not text:
@@ -70,16 +79,30 @@ def combine(spans):
         text = text.replace("\x02", "-").replace("\xad", "")
         if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text):
             raise ValueError(f"Недоступен текст фрагмента на с. {span.page + 1}.")
+        if not text:
+            continue
         if last and not joined:
             wrap = span.page != last.page or span.box[3] < last.box[1]
             gap = span.box[0] - last.box[2]
             if ((wrap or gap > 2.8) and not result[-1].endswith((" ", "-", "(", "[", "«", "/"))
                     and text[0] not in " .,;:!?»])%"):
-                result.append(" ")
-        result.append(text)
+                text = " " + text
+        # Resolve line wraps before splitting into languages, including adjacent
+        # fragments that contain the same inter-word space on both sides.
+        text = re.sub(r"[\s\u00a0]+", " ", text)
+        if result and result[-1].endswith(" "):
+            text = text.lstrip()
         last = span
         joined = False
-    return re.sub(r"[\s\u00a0]+", " ", "".join(result))
+        if not text:
+            continue
+        if result and span.language != language:
+            yield "".join(result), language
+            result.clear()
+        language = span.language
+        result.append(text)
+    if result:
+        yield "".join(result), language
 
 
 class Tagged:
@@ -88,6 +111,8 @@ class Tagged:
         root = pdf.trailer["/Root"].get("/StructTreeRoot")
         if not root or "typst" not in str((pdf.metadata or {}).get("/Creator", "")).lower():
             raise ValueError("Нужен PDF Typst с деревом структуры. Соберите его без --no-pdf-tags.")
+        self.metadata = from_pdf(pdf)
+        languages = page_languages(pdf)
         self.path = path
         self.pages = {page.indirect_reference.idnum: n for n, page in enumerate(pdf.pages)}
         self.names = pdf.named_destinations
@@ -112,7 +137,7 @@ class Tagged:
                         elif mcid < 0:
                             self.art[n].append(box)
                         if mcid >= 0:
-                            self.data[(n, mcid)].append(Piece(n, box, value))
+                            self.data[(n, mcid)].append(Piece(n, box, value, languages[n].get(mcid)))
         trees = self._children(root.get_object()["/K"], None, set())
         if len(trees) != 1 or trees[0].kind != "Document":
             raise ValueError("Нужен корневой элемент Document.")

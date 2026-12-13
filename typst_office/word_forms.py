@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass, field
 from io import BytesIO
+from math import isclose, isfinite
 
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT, WD_TAB_LEADER
 from docx.shared import Pt
@@ -34,20 +35,37 @@ class _Row:
     lines: list[tuple[float, float]] = field(default_factory=list)
 
 
+def _objects(page, text):
+    """Project depth-first PDFium objects from their immediate form to the sheet."""
+    max_depth = 15
+    transforms = [pdfium.PdfMatrix()]
+    for obj in page.get_objects(textpage=text, max_depth=max_depth):
+        parent = transforms[obj.level]
+        local = obj.get_matrix()
+        # PDFium already includes the object's own matrix in its bounds.
+        # Text origins and font scales, however, need the composed matrix.
+        matrix = local.multiply(parent)
+        if obj.type != pdf.FPDF_PAGEOBJ_FORM:
+            yield obj, parent.on_rect(*obj.get_bounds()), matrix
+            continue
+        if obj.level + 1 >= max_depth:
+            raise ValueError("Превышена глубина вложенности бланков PDF.")
+        a, b, c, d, _, _ = local.get()
+        if (not all(map(isfinite, matrix.get())) or min(a, d) <= 0
+                or max(abs(b), abs(c)) > 1e-5 or not isclose(a, d, rel_tol=1e-5)):
+            raise ValueError("Для вложенного бланка поддерживаются только сдвиг и пропорциональный масштаб.")
+        transforms[obj.level + 1:] = [matrix]
+
+
 def _rows(page, bottom):
     left, _, right, top = page.get_bbox()
     if page.get_rotation():
         raise ValueError("Разверните страницу бланка перед экспортом.")
     spans, rules = [], []
     with closing(page.get_textpage()) as text:
-        for obj in page.get_objects(textpage=text):
-            x0, y0, x1, y1 = obj.get_bounds()
-            a, b, c, d, x, y = obj.get_matrix().get()
-            if obj.type == pdf.FPDF_PAGEOBJ_FORM:
-                # A Typst include may wrap the form in a PDF Form XObject.
-                if any(abs(u-v) > .001 for u, v in zip((a, b, c, d, x, y), (1, 0, 0, 1, 0, 0))):
-                    raise ValueError("Вложенный бланк содержит преобразование координат.")
-            elif obj.type == pdf.FPDF_PAGEOBJ_PATH:
+        for obj, (x0, y0, x1, y1), matrix in _objects(page, text):
+            a, b, c, d, x, y = matrix.get()
+            if obj.type == pdf.FPDF_PAGEOBJ_PATH:
                 if y1 - y0 <= 1.6 and x1 - x0 >= 4:
                     rules.append((top - (y1+y0)/2, x0-left, x1-left))
             elif obj.type == pdf.FPDF_PAGEOBJ_IMAGE:

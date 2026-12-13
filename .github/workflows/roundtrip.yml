@@ -52,6 +52,9 @@ jobs:
           .venv/bin/typst-office check-docx native-docx/export.docx --no-title
           .venv/bin/typst-office build examples/record.typ odt native-odt
           .venv/bin/typst-office build examples/talk.typ pptx native-pptx
+          for kind in docx odt pptx; do
+            .venv/bin/typst-office check-metadata "native-$kind/export.$kind" --reference "native-$kind/reference.pdf"
+          done
       - name: Verify raw pixels and restored geometry
         run: |
           failed=0

@@ -111,7 +111,7 @@ class OfficeTests(unittest.TestCase):
             self.assertEqual(styles.xpath("//style:page-layout-properties/@style:print-orientation",
                                           namespaces=styles.nsmap), ["portrait", "landscape"])
             declared = manifest.xpath("//manifest:file-entry/@manifest:full-path", namespaces=manifest.nsmap)
-            self.assertCountEqual(declared, ["/", "content.xml", "styles.xml", *names])
+            self.assertCountEqual(declared, ["/", "content.xml", "styles.xml", "meta.xml", *names])
             for name, size in zip(names, [(400, 640), (640, 400)]):
                 with Image.open(io.BytesIO(z.read(name))) as image:
                     self.assertEqual(image.size, size)

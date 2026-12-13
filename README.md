@@ -6,11 +6,12 @@
 [Документация](https://kirill555dg.github.io/typst-office/) · [Сборка и проверки](docs/native.md) · [Пример сравнения](https://kirill555dg.github.io/typst-office/demo/)
 
 ```sh
-uv tool install git+https://github.com/Kirill555dg/typst-office.git@v0.3.1
+uv tool install git+https://github.com/Kirill555dg/typst-office.git@v0.4.0
 typst-office build main.typ docx out/word --root . --form-pages 2
 typst-office build main.typ odt out/writer --root . --form-pages 2
 typst-office build slides.typ pptx out/slides --root .
 typst-office check-docx out/word/export.docx
+typst-office check-metadata out/word/export.docx --reference out/word/reference.pdf
 ```
 
 В примере для записки первые два листа — титул и задание.
@@ -23,6 +24,8 @@ DOCX содержит абзацы, стили, заголовки, просты
 Сложные объекты, бланки, исходные номера и полноту нужно проверять отдельно.
 Примеры [презентаций](https://github.com/Kirill555dg/typst-defense-slides) экспортируются в текстовые блоки с графическим фоном.
 Автоматические проверки не дают заключения нормоконтролёра.
+
+[Проверка свойств и языков](docs/native.md#metadata) сверяет готовый файл с эталонным PDF.
 
 ## Разработка
 

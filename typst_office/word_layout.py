@@ -26,7 +26,7 @@ def field(par, code, cached="1"):
             par.add_run(cached)
 
 
-def create(title_page):
+def create(title_page, *, language=""):
     doc = Document()
     sec = doc.sections[0]
     # ГОСТ 7.32-2017 §6.1.1. 14 pt and justification are the chosen report profile.
@@ -52,7 +52,8 @@ def create(title_page):
         if weight:
             s.font.bold = True
         s.font.color.rgb = RGBColor(0, 0, 0)
-        props.append(element("lang", val="ru-RU"))
+        if language:
+            props.append(element("lang", val=language))
         fmt = s.paragraph_format
         fmt.alignment = align
         fmt.first_line_indent = Mm(indent)
