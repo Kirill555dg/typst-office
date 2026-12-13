@@ -1,7 +1,10 @@
 # Экспорт PDF в Word, Writer и PowerPoint
 
+Для редактируемой работы из исходника Typst используйте [build](native.md).
+Здесь описана отдельная проверка готовых PDF.
+
 Для экспорта с проверкой вёрстки используйте [обратную сборку](roundtrip.md).
-Для отдельной копии ODT выполните `pdf-proof export report.pdf report.odt --mode faithful`.
+Для отдельной копии ODT выполните `typst-office export report.pdf report.odt --mode faithful`.
 По умолчанию команда export создаёт редактируемую копию, поэтому для ODT режим нужно указать явно.
 
 | Режим | Word (.docx) | PowerPoint (.pptx) | Writer (.odt) |
@@ -20,7 +23,7 @@
 
 ```python
 from pathlib import Path
-from pdf_proof.office import convert
+from typst_office.office import convert
 
 convert(Path("report.pdf"), Path("report.docx"), "flow", 144)
 convert(Path("talk.pdf"), Path("talk.pptx"), "editable", 180)

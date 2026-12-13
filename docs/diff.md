@@ -2,7 +2,7 @@
 
 ```python
 from pathlib import Path
-from pdf_proof.diff_pdf import compare
+from typst_office.diff_pdf import compare
 
 different = compare(Path("before.pdf"), Path("after.pdf"), Path("comparison"))
 ```

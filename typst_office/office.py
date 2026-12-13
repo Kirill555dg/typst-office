@@ -332,18 +332,29 @@ def _word(doc, w, h, image, lines, flow, index, guard):
 
 
 def _blocks(lines):
-    """Combine left-aligned lines in titles and paragraphs, but not adjacent columns."""
-    block = []
+    """Match continuations independently in each column, retaining reading order."""
+    blocks, pending = [], []
     for line in lines:
-        if block:
-            prev = block[-1]
-            if (abs(prev.x - line.x) > .5 or not .9 * line.size <= line.y - prev.y <= 1.6 * line.size
-                    or prev.runs[0][1] != line.runs[0][1] or prev.size != line.size):
-                yield block
-                block = []
-        block.append(line)
-    if block:
-        yield block
+        # Column neighbours are interleaved by baseline. Keep candidates only
+        # while the next line could still have the same size and spacing.
+        pending = [block for block in pending if line.y - block[-1].y <= 1.6 * block[-1].size]
+        candidates = []
+        for block in pending:
+            first, prev = block[0], block[-1]
+            if (prev.size != line.size or line.y - prev.y < .9 * line.size
+                    or prev.runs[0][1] != line.runs[0][1]):
+                continue
+            aligned = abs(first.x - line.x) <= .5
+            centered = abs(first.x + first.right - line.x - line.right) <= .25 * line.size
+            if aligned or centered:
+                candidates.append(block)
+        if len(candidates) == 1:
+            candidates[0].append(line)
+        else:
+            block = [line]
+            blocks.append(block)
+            pending.append(block)
+    yield from blocks
 
 
 def _slide(deck, w, h, image, lines, index, guard):
@@ -364,8 +375,9 @@ def _slide(deck, w, h, image, lines, index, guard):
     for block in _blocks(lines):
         first = block[0]
         size = first.size
-        x, y = dx + scale * first.x, dy + scale * (first.y - size)
-        span = min(width - x, (max(l.right for l in block) - first.x + size) * scale)
+        left = min(line.x for line in block)
+        x, y = dx + scale * left, dy + scale * (first.y - size)
+        span = min(width - x, (max(l.right for l in block) - left + size) * scale)
         extent = (block[-1].y - first.y + 1.35 * size) * scale
         shape = slide.shapes.add_textbox(PptPt(x), PptPt(max(0, y)), PptPt(span), PptPt(extent))
         frame = shape.text_frame
@@ -376,6 +388,10 @@ def _slide(deck, w, h, image, lines, index, guard):
         for i, line in enumerate(block):
             p = frame.add_paragraph() if i else frame.paragraphs[0]
             p.space_before = p.space_after = PptPt(0)
+            # Centered captions can have different left edges. Give each
+            # paragraph its original offset without inserting spacer text.
+            if line.x > left:
+                p._p.get_or_add_pPr().set("marL", str(int(PptPt((line.x - left) * scale))))
             step = line.y - block[i-1].y if i else 1.2 * size
             p.line_spacing = PptPt(step * scale)
             for text, style in line.runs:
@@ -413,8 +429,9 @@ def convert(src: Path, dest: Path, mode: str, dpi: int):
                                   "Review the result.", stacklevel=2)
                 w, h = page.get_size()
                 guard, unit = 0, 1
-                if mode == "faithful":
-                    unit = float(reader.pages[idx].user_unit)
+                if mode == "faithful" or kind == ".pptx":
+                    if mode == "faithful":
+                        unit = float(reader.pages[idx].user_unit)
                     w, h = (_edge(x * unit, dpi, ppt=kind == ".pptx") for x in (w, h))
                     # An edge at 0 can shift outside the sheet by 0.05 pt in
                     # LO and trigger resampling in PDFium. Keep each boundary

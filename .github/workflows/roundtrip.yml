@@ -3,7 +3,8 @@ on:
   push:
     branches: [main]
     paths:
-      - 'pdf_proof/**'
+      - 'typst_office/**'
+      - 'examples/**'
       - 'tests/**'
       - 'docs/_files/before.pdf'
       - 'pyproject.toml'
@@ -22,17 +23,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Install LibreOffice and PDF Proof
+      - name: Install LibreOffice and Typst Office
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libreoffice-writer libreoffice-impress
           python3 -m venv .venv
           .venv/bin/python -m pip install .
           libreoffice --version
+      - name: Install checked Typst binary
+        run: |
+          file=typst-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/typst/typst/releases/download/v0.14.2/$file.tar.xz" -o typst.tar.xz
+          echo "a6044cbad2a954deb921167e257e120ac0a16b20339ec01121194ff9d394996d  typst.tar.xz" | sha256sum -c -
+          tar xf typst.tar.xz "$file/typst"
+          echo "$PWD/$file" >> "$GITHUB_PATH"
+      - name: Validate editable Office files
+        run: |
+          .venv/bin/python -m unittest discover -s tests
+          .venv/bin/typst-office build examples/record.typ docx native-docx
+          .venv/bin/typst-office check-docx native-docx/export.docx --no-title
+          .venv/bin/typst-office build examples/record.typ odt native-odt
+          .venv/bin/typst-office build examples/talk.typ pptx native-pptx
       - name: Verify raw pixels and restored geometry
         run: |
           failed=0
           for kind in docx odt pptx; do
-            .venv/bin/pdf-proof roundtrip docs/_files/before.pdf "$kind" "check-$kind" --restore-paper || failed=1
+            .venv/bin/typst-office roundtrip docs/_files/before.pdf "$kind" "check-$kind" --mode faithful --restore-paper || failed=1
           done
           exit "$failed"

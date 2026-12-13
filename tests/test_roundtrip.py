@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, NameObject
-from pdf_proof.roundtrip import roundtrip, _render
-from pdf_proof.cli import main
+from typst_office.roundtrip import roundtrip, _render
+from typst_office.cli import main
 
 
 def write_pdf(path, width, changed=False):
@@ -35,9 +35,9 @@ class TestRoundtrip(unittest.TestCase):
             path = office.with_suffix(".pdf")
             write_pdf(path, width, changed)
             return path
-        with (patch("pdf_proof.roundtrip._render", render),
-              patch("pdf_proof.roundtrip.executable", return_value="libreoffice"),
-              patch("pdf_proof.roundtrip.sp.check_output", return_value="test")):
+        with (patch("typst_office.roundtrip._render", render),
+              patch("typst_office.roundtrip.executable", return_value="libreoffice"),
+              patch("typst_office.roundtrip.sp.check_output", return_value="test")):
             return roundtrip(self.source, "odt", self.dest, restore_paper=restore)
 
     def test_strict_by_default(self):
@@ -71,7 +71,7 @@ class TestRoundtrip(unittest.TestCase):
         self.assertNotIn("restored", data)
 
     def test_no_pdf_means_error(self):
-        with patch("pdf_proof.roundtrip.sp.run") as run:
+        with patch("typst_office.roundtrip.sp.run") as run:
             run.return_value.returncode = 0
             with self.assertRaises(RuntimeError):
                 _render(self.root / "export.pptx", "soffice")
@@ -80,5 +80,5 @@ class TestRoundtrip(unittest.TestCase):
 
     def test_cli_exit_codes(self):
         for result in (True, False):
-            with patch("pdf_proof.roundtrip.roundtrip", return_value={"accepted": result}):
+            with patch("typst_office.roundtrip.roundtrip", return_value={"accepted": result}):
                 self.assertEqual(main(["roundtrip", "a.pdf", "pptx", "out"]), int(not result))

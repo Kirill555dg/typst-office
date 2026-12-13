@@ -18,7 +18,7 @@ from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 import pypdfium2 as pdfium
 
-from pdf_proof.office import convert
+from typst_office.office import Line, Style, convert
 
 
 def example(path, *, rotated=False, blank=False, stream=None, font=b"Helvetica"):
@@ -231,6 +231,33 @@ class OfficeTests(unittest.TestCase):
                     runs = [r for s in boxes for r in s.text_frame.paragraphs[0].runs]
                     self.assertEqual(len(runs), 2)
                     self.assertNotEqual(runs[0].font.color.rgb, runs[1].font.color.rgb)
+
+    def test_pptx_editable_shape_groups_and_interleaved_columns(self):
+        # The two centred lines in one box are separated in PDF reading order
+        # by a second, independent column. Keep their true horizontal offsets.
+        font = Style("Arial", 20, False, False, (40, 120, 200))
+        rows = [Line(40, 60, 160, [("Column A", font)]),
+                Line(240, 60, 290, [("B", font)]),
+                Line(70, 82, 130, [("Line", font)]),
+                Line(240, 82, 300, [("Second", font)])]
+        with patch("typst_office.office._extract", return_value=(rows, 0)):
+            slide = Presentation(self.export("pptx")).slides[0]
+        boxes = [s for s in slide.shapes if s.has_text_frame]
+        self.assertEqual([box.text for box in boxes], ["Column A\nLine", "B\nSecond"])
+        paragraphs = boxes[0].text_frame.paragraphs
+        self.assertEqual(int(paragraphs[1]._p.pPr.get("marL")), 30 * 12700)
+        self.assertEqual(paragraphs[1].line_spacing.pt, 22)
+        self.assertEqual(tuple(paragraphs[1].runs[0].font.color.rgb), font.rgb)
+        self.assertIsNone(boxes[1].text_frame.paragraphs[1]._p.pPr.get("marL"))
+
+    def test_editable_pptx_avoids_extra_pixel_at_import(self):
+        pdf = PdfWriter()
+        pdf.add_blank_page(960, 540)
+        pdf.write(self.src)
+        with self.assertWarnsRegex(UserWarning, "0 editable"):
+            deck = Presentation(self.export("pptx"))
+        for size, expected in ((deck.slide_width, 1920), (deck.slide_height, 1080)):
+            self.assertEqual(math.ceil(round(size.mm * 100) * 144 / 2540), expected)
 
     def test_bad_arguments(self):
         for suffix, mode, dpi in (("md", "editable", 96), ("pptx", "flow", 96),

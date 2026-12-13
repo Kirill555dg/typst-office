@@ -1,21 +1,42 @@
-# PDF Proof
+# Typst Office
 
-Локальный инструмент сравнения версий PDF и подготовки копий Word, Writer и PowerPoint. Работает с PDF из любого редактора. Исходные файлы и эталоны не перезаписывает.
+Сборка редактируемых DOCX, ODT и PPTX из исходников Typst.
+Программа создаёт эталонный PDF, проверяет структуру записки и сравнивает результат после экспорта из LibreOffice или Microsoft Office для macOS.
 
-[Документация](https://kirill555dg.github.io/pdf-proof/) · [Сравнение в браузере](https://kirill555dg.github.io/pdf-proof/demo/) · [Проверка в Git](docs/review.md) · [Экспорт](docs/office.md)
+[Документация](https://kirill555dg.github.io/typst-office/) · [Сборка и проверки](docs/native.md) · [Пример сравнения](https://kirill555dg.github.io/typst-office/demo/)
 
 ```sh
-uv tool install git+https://github.com/Kirill555dg/pdf-proof.git@v0.2.0
-pdf-proof diff before.pdf after.pdf review
-pdf-proof export report.pdf report.docx --mode editable
-pdf-proof export slides.pdf slides.pptx --mode faithful
-pdf-proof roundtrip report.pdf odt proof
+uv tool install git+https://github.com/Kirill555dg/typst-office.git@v0.3.0
+typst-office build main.typ docx out/word --root . --form-pages 2
+typst-office build main.typ odt out/writer --root . --form-pages 2
+typst-office build slides.typ pptx out/slides --root .
+typst-office check-docx out/word/export.docx
 ```
 
-Первая команда устанавливает приложение. Для разработки в клоне используйте `uv sync --locked` и `uv run pdf-proof`. Проверки запускаются командой `uv run python -m unittest discover -s tests`. Требуется Python 3.11 или новее. Тестовые PDF для демонстрации получены из [примера с разными интервалами](https://github.com/Kirill555dg/typst-gost-7-32/blob/main/examples/profiles/window.typ). Документация собирается через Diplodoc и публикуется при обновлении docs в main или ручном запуске workflow.
+В примере для записки первые два листа — титул и задание.
+Для документа без бланков уберите `--form-pages 2`.
+Нужны Python от 3.11, Typst (проверен 0.14.2), шрифты проекта и LibreOffice для стандартной проверки.
+Используйте только доверенные исходники.
 
-Открывайте `review/index.html` локально. Код выхода сравнения — 0 при совпадении, 1 при отличиях, 2 при ошибке. Проверяйте отдельно содержимое и ссылки, поскольку сравниваются пиксели и размеры листов. Результат Office зависит от исходного PDF, шрифтов и редактора. Сохраняйте редактируемый оригинал.
+DOCX содержит абзацы, стили, заголовки, простые таблицы и формулы Office Math.
+Профиль рассчитан на книжный A4 и примеры [ГОСТ 7.32](https://github.com/Kirill555dg/typst-gost-7-32).
+Сложные объекты, бланки, исходные номера и полноту нужно проверять отдельно.
+Примеры [презентаций](https://github.com/Kirill555dg/typst-defense-slides) экспортируются в текстовые блоки с графическим фоном.
+Автоматические проверки не дают заключения нормоконтролёра.
 
-[MIT](LICENSE) · [Отчёты Typst](https://github.com/Kirill555dg/typst-gost-7-32) · [Презентации Touying](https://github.com/Kirill555dg/typst-defense-slides)
+## Разработка
 
-[Как проверить обратную сборку](docs/roundtrip.md) через LibreOffice с нулевым порогом и отдельной проверкой размера бумаги.
+```sh
+uv sync --locked
+uv run python -m unittest discover -s tests
+uv run typst-office build examples/record.typ docx sample-word
+uv run typst-office build examples/talk.typ pptx sample-deck
+uv run typst-office diff docs/_files/before.pdf docs/_files/after.pdf review
+```
+
+Последняя команда намеренно показывает различие и возвращает 1.
+HTML открывается из `review/index.html`.
+Файлы проверок могут содержать все данные исходника.
+В GitHub Actions выполняется сборка учебных примеров через LibreOffice, документация Diplodoc публикуется на GitHub Pages.
+
+[Лицензия MIT](LICENSE)

@@ -8,7 +8,7 @@ from PIL import Image
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
-from pdf_proof.diff_pdf import compare
+from typst_office.diff_pdf import compare
 
 
 def write_pdf(path, lines, width=216, height=288, red=0, unit=1):

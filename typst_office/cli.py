@@ -7,8 +7,21 @@ import tempfile
 
 
 def main(args=None):
-    cli = argparse.ArgumentParser(prog="pdf-proof", description="Сравнить PDF или подготовить копию для Office.")
+    cli = argparse.ArgumentParser(prog="typst-office", description="Собрать редактируемый документ из Typst и проверить его в Office.")
     sub = cli.add_subparsers(dest="command", required=True)
+    create = sub.add_parser("build", help="собрать .typ в редактируемый документ и проверить вёрстку")
+    create.add_argument("source", type=Path)
+    create.add_argument("format", choices=["docx", "odt", "pptx"])
+    create.add_argument("output", type=Path, help="новый каталог для документа, PDF и результатов проверок")
+    create.add_argument("--root", type=Path, help="корень проекта Typst")
+    create.add_argument("--input", action="append", default=[], metavar="КЛЮЧ=ЗНАЧЕНИЕ")
+    create.add_argument("--form-pages", type=int, default=0, help="число начальных страниц бланков")
+    create.add_argument("--table-break", action="append", default=[], metavar="НОМЕР:СТРОКА",
+                        help="начать продолжение таблицы после указанной строки данных")
+    create.add_argument("--engine", choices=["libreoffice", "microsoft", "both", "none"], default="libreoffice")
+    inspect = sub.add_parser("check-docx", help="проверить абзацы, шрифты и поля в документе Word")
+    inspect.add_argument("document", type=Path)
+    inspect.add_argument("--no-title", action="store_true", help="документ без титульного листа")
     view = sub.add_parser("diff", help="сравнить два PDF")
     view.add_argument("before", type=Path)
     view.add_argument("after", type=Path)
@@ -25,10 +38,35 @@ def main(args=None):
     check.add_argument("--mode", choices=["editable", "faithful", "flow"], default="faithful")
     check.add_argument("--restore-paper", action="store_true",
                        help="отдельно вернуть исходные границы бумаги при совпадении всех пикселей")
-    for cmd in (view, export, check):
+    for cmd in (view, export, check, create):
         cmd.add_argument("--dpi", type=int, default=144)
     a = cli.parse_args(args)
     try:
+        if a.command == "check-docx":
+            from .word_check import check_docx
+            checks = check_docx(a.document, title_page=not a.no_title)
+            print(json.dumps(checks, ensure_ascii=False, indent=2))
+            return int(bool(checks["errors"]))
+        if a.command == "build":
+            from .build import build
+            cuts = {}
+            for cut in a.table_break:
+                name, _, row = cut.rpartition(":")
+                if not name or not row.isdecimal() or int(row) < 1:
+                    raise ValueError("--table-break ожидает номер таблицы и строку, например А.1:22")
+                cuts.setdefault(name, []).append(int(row))
+            report = build(a.source, a.format, a.output, root=a.root, inputs=a.input, dpi=a.dpi,
+                           form_pages=a.form_pages, engine=a.engine, breaks=cuts)
+            print((a.output / report["office"]).resolve())
+            print((a.output / "checks.json").resolve())
+            print(json.dumps(report["structure"]["stats"], ensure_ascii=False))
+            for info in report["renderings"].values():
+                print(info["engine"], "·", info["review"])
+                for warn in info.get("content", {}).get("warnings", []):
+                    print(warn, file=sys.stderr)
+            for msg in report["structure"]["warnings"] + report["errors"]:
+                print(msg, file=sys.stderr)
+            return int(bool(report["errors"]))
         if a.command == "diff":
             from .diff_pdf import compare
             changed = compare(a.before, a.after, a.output, a.dpi, a.threshold)
@@ -56,7 +94,7 @@ def main(args=None):
         print(a.dest.resolve())
         return 0
     except Exception as exc:
-        print(f"pdf-proof: {exc}", file=sys.stderr)
+        print(f"typst-office: {exc}", file=sys.stderr)
         return 2
 
 

@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths:
       - 'docs/**'
-      - 'pdf_proof/**'
+      - 'typst_office/**'
       - 'tests/**'
       - 'uv.lock'
       - 'pyproject.toml'
@@ -43,7 +43,7 @@ jobs:
           .venv/bin/python -m pip install .
           .venv/bin/python -m unittest discover -s tests
           result=0
-          .venv/bin/pdf-proof diff docs/_files/before.pdf docs/_files/after.pdf _site/demo || result=$?
+          .venv/bin/typst-office diff docs/_files/before.pdf docs/_files/after.pdf _site/demo || result=$?
           test "$result" = 1
           test -s _site/demo/index.html
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

@@ -3,9 +3,9 @@ requires = ["setuptools>=75"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pdf-proof"
-version = "0.2.0"
-description = "Compare PDF pages locally and produce visual or editable Office copies."
+name = "typst-office"
+version = "0.3.0"
+description = "Build editable Office documents from Typst sources and check the document and its rendering."
 authors = [{name = "Kirill555dg"}]
 license = "MIT"
 requires-python = ">=3.11"
@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
-pdf-proof = "pdf_proof.cli:main"
+typst-office = "typst_office.cli:main"
 
 [tool.setuptools]
-packages = ["pdf_proof"]
+packages = ["typst_office"]

@@ -1,15 +1,18 @@
 # Проверка через LibreOffice
 
+Для редактируемой работы из исходника Typst используйте [build](native.md).
+Здесь описана отдельная проверка готовых PDF.
+
 Соберите исходный PDF один раз.
 На каждой проверке используйте тот же PDF, те же шрифты при сборке и новую папку для результата.
-Нужны LibreOffice в PATH или приложение LibreOffice в /Applications на macOS и [PDF Proof](index.md).
+Нужны LibreOffice в PATH или приложение LibreOffice в /Applications на macOS и [Typst Office](index.md).
 
 ```sh
 typst compile main.typ report.pdf
 typst compile slides.typ slides.pdf
-pdf-proof roundtrip report.pdf docx word
-pdf-proof roundtrip report.pdf odt writer
-pdf-proof roundtrip slides.pdf pptx impress
+typst-office roundtrip report.pdf docx word
+typst-office roundtrip report.pdf odt writer
+typst-office roundtrip slides.pdf pptx impress
 ```
 
 Каждая команда создаёт копию в формате Office и открывает её в отдельном временном профиле LibreOffice.
@@ -43,7 +46,7 @@ Word, Writer и Impress хранят размеры в разных единиц
 Увидеть это можно в `before_size_pt` и `after_size_pt` в файле `review/report.json`.
 
 ```sh
-pdf-proof roundtrip report.pdf docx word-paper --restore-paper
+typst-office roundtrip report.pdf docx word-paper --restore-paper
 ```
 
 С этим флагом при равенстве всех пикселей на всех страницах разрешён дополнительный шаг.

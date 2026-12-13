@@ -1,13 +1,15 @@
-title: PDF Proof
+title: Typst Office
 href: index.md
 items:
-  - name: Первое сравнение
+  - name: Из Typst в DOCX, ODT и PPTX
+    href: native.md
+  - name: Начало работы
     href: index.md
   - name: Как читать различия
     href: diff.md
   - name: Приёмка в Git
     href: review.md
-  - name: Word, Writer и PowerPoint
+  - name: Экспорт готового PDF
     href: office.md
   - name: Обратная сборка и сравнение
     href: roundtrip.md
