@@ -7,6 +7,8 @@ from zipfile import ZipFile
 
 from lxml import etree
 
+from .word_layout import BODY_STEP, CAPTION_GAP, TABLE_GAP
+
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 RID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 SPECIAL = {
@@ -113,7 +115,7 @@ class _Styles:
         return faults
 
 
-def _paragraph_errors(props, heading, structural, first):
+def _paragraph_errors(props, heading, structural, first, after_table=False):
     required = "center" if structural else ("left" if heading else "both")
     if _attr(props, "jc", default="left") != required:
         yield "неверное выравнивание (" + {"both": "нужно по ширине", "center": "нужно по центру",
@@ -126,10 +128,13 @@ def _paragraph_errors(props, heading, structural, first):
     if (_attr(props, "spacing", "lineRule", "auto") != "auto" or
             _attr(props, "spacing", "line", "240") not in (("240", "360") if heading else ("360",))):
         yield "проверьте межстрочный интервал"
-    if not heading and any(_attr(props, "spacing", k, "0") not in ("0", "false", "off")
-                           for k in ("before", "after", "beforeLines", "afterLines",
-                                     "beforeAutospacing", "afterAutospacing")):
-        yield "интервалы до и после абзаца должны быть нулевыми"
+    if not heading:
+        expected = round(TABLE_GAP * 20) if after_table else 0
+        if int(_attr(props, "spacing", "before", "0")) != expected or any(
+                _attr(props, "spacing", k, "0") not in ("0", "false", "off")
+                for k in ("after", "beforeLines", "afterLines", "beforeAutospacing", "afterAutospacing")):
+            yield ("проверьте просвет после таблицы" if after_table
+                   else "интервалы до и после абзаца должны быть нулевыми")
     if heading == 1 and not first and not _on(_attr(props, "pageBreakBefore")):
         yield "раздел должен начинаться с новой страницы"
 
@@ -151,7 +156,39 @@ def _page_field(p):
     return False
 
 
-def _sections(archive, styles, sections, errors, title_page):
+def _form_section(body, sections, errors):
+    """Recognize only a distinct, leading section consisting entirely of form paragraphs."""
+    if len(sections) < 2:
+        return 0, False
+    last = sections[0].getparent().getparent()
+    front = list(body)[:body.index(last)+1] if last.getparent() is body else []
+    if not front or any(p.tag != W+"p" or _val(p.find(W+"pPr"), "pStyle") != "GOSTForm" for p in front):
+        return 0, False
+    count = 1 + sum(_on(_val(p.find(W+"pPr"), "pageBreakBefore")) for p in front[1:])
+    wp = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
+    fixed = any(p.find(".//"+wp+"anchor") is not None for p in front)
+    if fixed:
+        if len(front) != count:
+            errors.append("Каждый цельный бланк должен занимать отдельную страницу.")
+        for i, p in enumerate(front, 1):
+            anchors = p.findall(".//"+wp+"anchor")
+            if len(anchors) != 1 or len(p.findall(".//"+W+"drawing")) != 1:
+                errors.append(f"Бланк {i}. Требуется ровно одно изображение.")
+                continue
+            anchor = anchors[0]
+            box = anchor.find(wp+"extent")
+            # Writer can round an edge by half a pixel of the 300 dpi source.
+            tolerance = round(914400 / (2 * 300))
+            if (box is None or any(abs(int(box.get(key, 0))/36000 - mm) > .1
+                                   for key, mm in (("cx", 210), ("cy", 297))) or any(
+                    not 0 <= int(anchor.findtext(
+                        wp+"position"+axis+"[@relativeFrom='page']/"+wp+"posOffset") or "-1") <= tolerance
+                    for axis in "HV")):
+                errors.append(f"Бланк {i}. Изображение должно совпадать с границами A4.")
+    return count, fixed
+
+
+def _sections(archive, styles, sections, errors, title_page, forms, fixed):
     rels = {r.get("Id"): r for r in _xml(archive, "word/_rels/document.xml.rels")
             if r.get("TargetMode") != "External" and r.get("Type", "").endswith("/footer")}
     even = ("word/settings.xml" in archive.namelist()
@@ -163,6 +200,8 @@ def _sections(archive, styles, sections, errors, title_page):
         if size is None or not _twips(size.get(W + "w"), 210) or not _twips(size.get(W + "h"), 297):
             errors.append(where + "Ожидается книжный лист A4.")
         for side, expected in (("left", 30), ("right", 15), ("top", 20), ("bottom", 20), ("gutter", 0)):
+            if fixed and i == 1:
+                expected = 0
             if margin is None or not _twips(margin.get(W + side, "0"), expected):
                 field = {"left": "Левое поле", "right": "Правое поле", "top": "Верхнее поле",
                          "bottom": "Нижнее поле", "gutter": "Дополнительное поле переплёта"}[side]
@@ -181,7 +220,11 @@ def _sections(archive, styles, sections, errors, title_page):
             footers[ref.get(W + "type")] = list(_xml(archive, target).iter(W + "p"))
         separate = _on(_val(section, "titlePg"))
         required = ["default"] + (["even"] if even else [])
-        if title_page and i == 1:
+        if forms and i == 1:
+            if footers or separate:
+                errors.append("В разделе бланков требуется скрыть номера всех листов.")
+            continue
+        elif title_page and i == 1:
             if not separate or any(_page_field(p) or any(t.text for t in p.iter(W + "t"))
                                    for p in footers.get("first", [])):
                 errors.append(where + "На титульном листе должен быть скрыт номер страницы.")
@@ -217,9 +260,11 @@ def check_docx(path: Path, *, title_page=True):
         sections = list(body.iter(W + "sectPr"))
         if not sections:
             errors.append("Отсутствуют параметры листа.")
-        _sections(archive, styles, sections, errors, title_page)
+        forms, fixed = _form_section(body, sections, errors) if title_page else (0, False)
+        _sections(archive, styles, sections, errors, title_page, forms, fixed)
     paragraphs = list(body.iter(W + "p"))
     stats = dict(sections=len(sections), paragraphs=len(paragraphs), body=0, headings=0,
+                 first_numbered_page=forms + 1 if forms else (2 if title_page else 1),
                  special=0, tables=len(list(body.iter(W + "tbl"))),
                  pictures=len(list(body.iter(W + "drawing"))))
     if any(True for _ in body.iter(W + "txbxContent", W + "framePr", "{urn:schemas-microsoft-com:vml}textbox")):
@@ -230,11 +275,32 @@ def check_docx(path: Path, *, title_page=True):
         # Only direct w:t children. A text box run belongs to its own nested paragraph.
         runs = [r for r in p.iter(W + "r") if any(t.text for t in r.findall(W + "t"))
                 and next(r.iterancestors(W + "p")) is p]
-        if not runs:
+        if not runs and _val(p.find(W+"pPr"), "pStyle") != "GOSTEquation":
             continue
         chain, props = styles.paragraph(p)
         key = chain[-1].get(W + "styleId")
+        prev = p.getprevious()
+        after_table = prev is not None and prev.tag == W + "tbl"
         if key in SPECIAL:
+            if key == "GOSTCaption":
+                previous_style = _val(prev.find(W+"pPr"), "pStyle") if prev is not None else None
+                caption = "".join(t.text or "" for t in p.iter(W+"t"))
+                above = re.match(r"^(?:Таблица|Листинг|Продолжение (?:таблицы|листинга))\s", caption)
+                table = (p.getnext() is not None and p.getnext().tag == W+"tbl"
+                         and (above or previous_style not in {"GOSTCode", "GOSTFigure"}))
+                if _attr(props, "jc", default="left") != ("left" if table else "center") or any(
+                        int(_attr(props, "ind", side, "0")) for side in ("firstLine", "left", "right", "hanging")):
+                    errors.append(f"Абзац {i}. Проверьте выравнивание подписи и отступы.")
+                if not _on(_attr(props, "keepLines")) or not _on(_attr(props, "suppressAutoHyphens")):
+                    errors.append(f"Абзац {i}. Удерживайте строки подписи вместе без переносов слов.")
+                if table and not _on(_attr(props, "keepNext")):
+                    errors.append(f"Абзац {i}. Подпись должна быть связана с таблицей.")
+                if not table and int(_attr(props, "spacing", "after", "0")) != round(CAPTION_GAP * 20):
+                    errors.append(f"Абзац {i}. Проверьте интервал после подписи рисунка.")
+            if key == "GOSTEquation" and any(
+                    int(_attr(props, "spacing", side, "0")) < round(BODY_STEP * 20)
+                    for side in ("before", "after")):
+                errors.append(f"Абзац {i}. Оставьте свободную строку сверху и снизу формулы.")
             special[key] += 1
             stats["special"] += 1
             if key not in {"GOSTForm", "GOSTFigure", "GOSTEquation"}:
@@ -258,7 +324,7 @@ def check_docx(path: Path, *, title_page=True):
         structural = role == "GOSTSection"
         level = 1 if structural else (int(role[-1]) if role.startswith("Heading") else 0)
         stats["headings" if level else "body"] += 1
-        errors.extend(name + e + "." for e in _paragraph_errors(props, level, structural, i == 1))
+        errors.extend(name + e + "." for e in _paragraph_errors(props, level, structural, i == 1, after_table))
         seen = set()
         for n, run in enumerate(runs, 1):
             for issue in styles.run_errors(chain, run, level in (1, 2)):

@@ -30,7 +30,7 @@ def _values(meta):
     # dc:creator is the *last editor* in ODF. A conversion provides no evidence
     # about the editor, number of editing sessions, or time spent editing.
     return {
-        "dc:title": meta.title, "dc:description": meta.description,
+        "dc:title": meta.title, "dc:description": meta.description, "dc:subject": meta.description,
         "meta:initial-creator": meta.author, "meta:keyword": meta.keywords,
         "dc:language": meta.language, "meta:generator": meta.generator,
         "meta:creation-date": meta.created, "dc:date": meta.modified,
@@ -121,7 +121,7 @@ def update_odt(parts: dict[str, bytes], meta) -> dict[str, bytes]:
     return {path: xml for path, xml in changes.items() if parts.get(path) != xml}
 
 
-def audit_odt(parts: dict[str, bytes], meta) -> list[str]:
+def audit_odt(parts: dict[str, bytes], meta, *, legacy_subject=False) -> list[str]:
     """Compare the final file to the source without printing private values."""
     errors = []
     try:
@@ -133,6 +133,8 @@ def audit_odt(parts: dict[str, bytes], meta) -> list[str]:
         if len(fields) != 1:
             raise ValueError
         for name, value in _values(meta).items():
+            if name == "dc:subject" and legacy_subject:
+                continue
             values = [child.text for child in fields[0].findall(name, NS)]
             if values != ([value] if value else []):
                 errors.append(f"В ODT неверно заполнено поле {name}.")

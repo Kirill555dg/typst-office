@@ -69,7 +69,7 @@ class TestContentCheck(unittest.TestCase):
         self.front.append((315, 30, "1"))
         result = self.render()
         self.assertEqual(result["stats"]["missing"], 1)
-        self.assertTrue(any("титул" in s for s in result["errors"]))
+        self.assertTrue(any("титульном листе" in s for s in result["errors"]))
 
     def test_margin_and_footer_checks(self):
         for x, y, word in ((30, 600, "левое"), (569, 650, "правое"),

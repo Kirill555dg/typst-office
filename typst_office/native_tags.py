@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import closing
+from ctypes import byref, c_ubyte, c_ulong
 from dataclasses import dataclass, field
 from functools import cached_property
 from io import BytesIO
@@ -41,6 +42,14 @@ class Node:
             if isinstance(child, Node):
                 yield from child.walk(*tags)
 
+    def inline_children(self):
+        """Unwrap structural and emphasis tags without flattening nested links."""
+        for child in self.children:
+            if isinstance(child, Piece) or child.kind in ("Link", "Formula", "Note", "Lbl"):
+                yield child
+            elif child.kind != "L":  # Nested lists have their own paragraphs.
+                yield from child.inline_children()
+
     @cached_property
     def pieces(self):
         return [s for child in self.children
@@ -63,7 +72,45 @@ def combine(spans):
     return "".join(text for text, _ in text_runs(spans))
 
 
-def text_runs(spans):
+def _actual_space(obj):
+    """Typst may reuse the ordinary space glyph and tag just this object /ActualText."""
+    data, size = (c_ubyte * 4)(), c_ulong()
+    for i in reversed(range(raw.FPDFPageObj_CountMarks(obj))):
+        mark = raw.FPDFPageObj_GetMark(obj, i)
+        if raw.FPDFPageObjMark_GetParamBlobValue(mark, b"ActualText", data, 4, byref(size)):
+            if size.value == 4 and bytes(data) == b"\xfe\xff\x00\xa0":
+                return "\xa0"
+            return " " if size.value == 4 and bytes(data) == b"\xfe\xff\x00 " else None
+    return None
+
+
+def _standalone_spaces(page, missing):
+    """A space between two links can be its own marked span, invisible to PDFium.
+
+    Only accept a single U+00A0 decoded from the font under that exact MCID.
+    No matching by text, geometric distance or character class.
+    """
+    stack, values = [None], defaultdict(list)
+
+    def before(op, args, *_):
+        if op in (b"BDC", b"BMC"):
+            attrs = args[1] if len(args) > 1 and isinstance(args[1], dict) else {}
+            stack.append(None if "/ActualText" in attrs else attrs.get("/MCID", stack[-1]))
+        elif op == b"EMC" and len(stack) > 1:
+            stack.pop()
+
+    def visit(text, *_):
+        if stack[-1] in missing:
+            values[stack[-1]].append(text)
+
+    page.extract_text(visitor_operand_before=before, visitor_text=visit)
+    for mcid, value in values.items():
+        # pypdf 5 may add an ordinary leading space from the previous text matrix.
+        if "".join(value).strip(" \t\r\n") == "\xa0":
+            missing[mcid].text = "\xa0"
+
+
+def text_runs(spans, *, soft_hyphens=False):
     """PDFium codes a discretionary line-end hyphen as STX. Keep lexical hyphens."""
     result = []
     last = None
@@ -74,6 +121,8 @@ def text_runs(spans):
         if not text:
             continue
         if text in ("\x02", "\xad"):
+            if soft_hyphens and result and result[-1][-1:].isalpha():
+                result.append("\xad")
             joined = True
             continue
         text = text.replace("\x02", "-").replace("\xad", "")
@@ -84,14 +133,16 @@ def text_runs(spans):
         if last and not joined:
             wrap = span.page != last.page or span.box[3] < last.box[1]
             gap = span.box[0] - last.box[2]
-            if ((wrap or gap > 2.8) and not result[-1].endswith((" ", "-", "(", "[", "«", "/"))
-                    and text[0] not in " .,;:!?»])%"):
+            if ((wrap or gap > 2.8) and not result[-1].endswith((" ", "\xa0", "-", "(", "[", "«", "/"))
+                    and text[0] not in " \xa0.,;:!?»])%"):
                 text = " " + text
         # Resolve line wraps before splitting into languages, including adjacent
         # fragments that contain the same inter-word space on both sides.
-        text = re.sub(r"[\s\u00a0]+", " ", text)
-        if result and result[-1].endswith(" "):
-            text = text.lstrip()
+        text = re.sub(r"\s+", lambda m: "\xa0" if "\xa0" in m[0] else " ", text)
+        if result and result[-1][-1].isspace() and text[0].isspace():
+            if text[0] == "\xa0":
+                result[-1] = result[-1][:-1] + "\xa0"
+            text = text[1:]
         last = span
         joined = False
         if not text:
@@ -127,6 +178,7 @@ class Tagged:
                     if abs(w - 595.28) > .3 or abs(h - 841.89) > .3:
                         raise ValueError(f"С. {n+1}. Для профиля записки нужен книжный лист A4.")
                     self.sizes.append((w, h))
+                    missing = {}
                     for obj in page.get_objects(max_depth=1):
                         mcid = raw.FPDFPageObj_GetMarkedContentID(obj)
                         box = obj.get_bounds()
@@ -134,14 +186,30 @@ class Tagged:
                         if obj.type == raw.FPDF_PAGEOBJ_TEXT:
                             obj.textpage = text
                             value = obj.extract()
+                            if mcid >= 0 and not value.strip():
+                                value = _actual_space(obj) or value
                         elif mcid < 0:
                             self.art[n].append(box)
                         if mcid >= 0:
-                            self.data[(n, mcid)].append(Piece(n, box, value, languages[n].get(mcid)))
+                            piece = Piece(n, box, value, languages[n].get(mcid))
+                            self.data[(n, mcid)].append(piece)
+                            if not value and obj.type == raw.FPDF_PAGEOBJ_TEXT:
+                                missing[mcid] = piece
+                    missing = {mid: s for mid, s in missing.items() if len(self.data[(n, mid)]) == 1}
+                    if missing:
+                        _standalone_spaces(pdf.pages[n], missing)
         trees = self._children(root.get_object()["/K"], None, set())
         if len(trees) != 1 or trees[0].kind != "Document":
             raise ValueError("Нужен корневой элемент Document.")
         self.blocks = trees[0].children
+
+    def paragraph_blocks(self):
+        """A single PDF list may span sheets. Keep each entry independently addressable."""
+        for block in self.blocks:
+            if isinstance(block, Node) and block.kind == "L":
+                yield from block.walk("LI")
+            else:
+                yield block
 
     def _children(self, kids, page, ancestors):
         out = []

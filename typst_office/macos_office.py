@@ -37,6 +37,11 @@ on run argv
         tell application id "{app}"
             set appVersion to version
             {opening}
+            -- Opening a large document may return before it is addressable by name.
+            repeat 100 times
+                if exists {kind} docName then exit repeat
+                delay 0.1
+            end repeat
             set docRef to {kind} docName
             set locationText to full name of docRef
             if locationText is not (item 1 of argv) and locationText is not (src as text) then error "Wrong temporary copy"

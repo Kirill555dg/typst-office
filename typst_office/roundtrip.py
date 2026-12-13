@@ -14,7 +14,7 @@ from pypdf.generic import RectangleObject
 
 from .diff_pdf import compare
 from .office import convert
-from .metadata import from_pdf, render_warnings
+from .pdf_metadata import inspect_render
 
 
 def executable():
@@ -29,6 +29,8 @@ def _render(office: Path, binary: str):
     engine = "impress" if office.suffix == ".pptx" else "writer"
     options = {
         "UseLosslessCompression": {"type": "boolean", "value": "true"},
+        # Preserve text structure and span languages where the editor supports them.
+        "UseTaggedPDF": {"type": "boolean", "value": "true"},
         "ReduceImageResolution": {"type": "boolean", "value": "false"},
     }
     with TemporaryDirectory() as profile:
@@ -82,7 +84,7 @@ def _restore_paper(original, raw, target):
     return True
 
 
-def roundtrip(source: Path, kind: str, output: Path, mode="faithful", dpi=144, restore_paper=False):
+def roundtrip(source: Path, kind: str, output: Path, mode="faithful", dpi=144, restore_paper=False, *, restore_metadata=False):
     """The strict gate covers every pixel and the sheet geometry. No tolerance option."""
     if kind not in {"docx", "odt", "pptx"}:
         raise ValueError("Ожидается docx, odt или pptx.")
@@ -99,7 +101,7 @@ def roundtrip(source: Path, kind: str, output: Path, mode="faithful", dpi=144, r
         audit = convert(pdf, office, mode, dpi)
         raw = _render(office, binary)
         direct = _proof(pdf, raw, dest / "review", dpi)
-        direct["metadata_warnings"] = render_warnings(from_pdf(PdfReader(pdf)), raw)
+        direct.update(inspect_render(pdf, raw, restore=restore_metadata))
         data = {
             "schema_version": 1, "source": source.name, "source_sha256": _digest(pdf),
             "office": office.name, "office_sha256": _digest(office), "mode": mode,

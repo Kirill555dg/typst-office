@@ -1,14 +1,17 @@
 """Small programmatic form fixtures. No proprietary artwork or real names."""
+from io import BytesIO
 from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from zipfile import ZipFile
 
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
 from docx.shared import Mm, Pt
-from pypdf import PdfWriter
+from PIL import Image, ImageDraw
+from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 from typst_office.word_forms import append_form
@@ -90,6 +93,8 @@ class TestWordForms(unittest.TestCase):
         result = Document(self.path)
         self.assertEqual(len(result.inline_shapes), 2)
         self.assertAlmostEqual(result.inline_shapes[0].width.pt, 48, places=1)
+        for side in "LRTB":
+            self.assertEqual(result.inline_shapes[0]._inline.get("dist" + side), "0")
         self.assertFalse(result._element.xpath("//w:txbxContent|//w:pict|//wp:anchor"))
         self.assertTrue(result._element.xpath('//w:tab[@w:leader="underscore"]'))
         rows = result.paragraphs
@@ -144,6 +149,39 @@ class TestWordForms(unittest.TestCase):
         self.assertEqual(direct.runs[0].font.size.pt, 14)
         self.assertAlmostEqual(direct.paragraph_format.left_indent.pt + result.sections[0].left_margin.pt,
                                100, places=1)
+
+    @unittest.skipUnless(shutil.which("typst"), "Typst not installed")
+    def test_typst_emblem_preserves_soft_mask_in_embedded_form(self):
+        # Black RGB outside the mark must be invisible. Partial alpha matters
+        # along the edges of a seal, so flattening onto white is insufficient.
+        emblem = self.pdf.with_suffix(".png")
+        with Image.new("RGBA", (120, 80), (0, 0, 0, 0)) as source:
+            draw = ImageDraw.Draw(source)
+            draw.rectangle((20, 20, 59, 59), fill=(40, 140, 200, 255))
+            draw.rectangle((60, 20, 99, 59), fill=(100, 150, 240, 128))
+            source.save(emblem)
+        form = self.pdf.with_suffix(".typ")
+        form.write_text('#set page(paper: "a4", margin: 30mm)\n'
+                        '#image("form.png", width: 55.35pt)\n\nStudy', encoding="utf-8")
+        subprocess.run(["typst", "compile", str(form)], check=True, timeout=30)
+        objects = PdfReader(self.pdf).pages[0]["/Resources"]["/XObject"]
+        self.assertTrue(any("/SMask" in obj.get_object() for obj in objects.values()))
+        demo = form.with_name("demo.typ")
+        demo.write_text('#set page(paper: "a4", margin: 0pt)\n'
+                        '#place(top + left, dx: 5mm, image("form.pdf", width: 200mm))', encoding="utf-8")
+        subprocess.run(["typst", "compile", str(demo)], check=True, timeout=30)
+        append_form(self.doc, demo.with_suffix(".pdf"), 0)
+        self.doc.save(self.path)
+        self.assertEqual(self.doc.paragraphs[-1].text, "Study")
+        self.assertAlmostEqual(self.doc.inline_shapes[0].width.pt, 55.35 * 200 / 210, places=1)
+        with ZipFile(self.path) as archive:
+            media, = [name for name in archive.namelist() if name.startswith("word/media/")]
+            with Image.open(BytesIO(archive.read(media))) as image:
+                self.assertEqual(image.mode, "RGBA")
+                self.assertEqual(image.size, (120, 80))
+                self.assertEqual(image.getpixel((0, 0))[3], 0)
+                self.assertEqual(image.getpixel((30, 40)), (40, 140, 200, 255))
+                self.assertEqual(image.getpixel((70, 40)), (100, 150, 240, 128))
 
     def test_rejects_rotated_reflected_skewed_and_stretched_forms(self):
         for matrix in (b"0 1 -1 0 595 0", b"-1 0 0 1 595 0", b"1 0 .1 1 0 0", b".9 0 0 1 0 0"):

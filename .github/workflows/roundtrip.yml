@@ -48,17 +48,36 @@ jobs:
       - name: Validate editable Office files
         run: |
           .venv/bin/python -m unittest discover -s tests
-          .venv/bin/typst-office build examples/record.typ docx native-docx
+          .venv/bin/typst-office build examples/record.typ docx native-docx --restore-metadata
           .venv/bin/typst-office check-docx native-docx/export.docx --no-title
-          .venv/bin/typst-office build examples/record.typ odt native-odt
-          .venv/bin/typst-office build examples/talk.typ pptx native-pptx
+          .venv/bin/typst-office build examples/record.typ odt native-odt --restore-metadata
+          .venv/bin/typst-office build examples/talk.typ pptx native-pptx --restore-metadata
           for kind in docx odt pptx; do
             .venv/bin/typst-office check-metadata "native-$kind/export.$kind" --reference "native-$kind/reference.pdf"
           done
+          .venv/bin/typst-office build examples/table.typ docx continued
+          .venv/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+          checks = json.loads(Path("continued/checks.json").read_text())
+          cuts = checks["pagination"]["automatic"]["1"]
+          assert cuts and all(row % 2 == 0 for row in cuts)
+          result = checks["renderings"]["libreoffice"]
+          assert result["content"]["stats"]["data_rows"] == 48
+          assert not result["tables"]["errors"] and not result["tables"]["warnings"]
+          for kind in ("docx", "odt", "pptx"):
+              checks = json.loads(Path(f"native-{kind}/checks.json").read_text())
+              proof = checks["renderings"]["libreoffice"]
+              assert proof["metadata_check"]["fields"]["info.Subject"]["status"] == "match"
+              restored = proof["metadata_restore"]
+              assert restored["status"] in ("restored", "not_needed")
+              if restored["status"] == "restored":
+                  assert restored["integrity"]["changed_pixels"] == 0
+          PY
       - name: Verify raw pixels and restored geometry
         run: |
           failed=0
           for kind in docx odt pptx; do
-            .venv/bin/typst-office roundtrip docs/_files/before.pdf "$kind" "check-$kind" --mode faithful --restore-paper || failed=1
+            .venv/bin/typst-office roundtrip docs/_files/before.pdf "$kind" "check-$kind" --mode faithful --restore-paper --restore-metadata || failed=1
           done
           exit "$failed"

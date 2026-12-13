@@ -51,7 +51,7 @@ def _paragraphs(docx, stats):
             yield index, name, parts
 
 
-def _sheet(page, unit, index, form_pages, errors):
+def _sheet(page, unit, index, form_pages, first_number, errors):
     width, height = (n*unit for n in page.get_size())
     if abs(width - 210*MM) > 1 or abs(height - 297*MM) > 1:
         errors.append(f"С. {index}. Ожидается книжный формат A4.")
@@ -62,9 +62,10 @@ def _sheet(page, unit, index, form_pages, errors):
     with closing(page.get_textpage()) as txt:
         body = _clean(txt.get_text_bounded(bottom=bottom+footer/unit))
         number = txt.get_text_bounded(top=bottom+footer/unit).strip()
-        if index == 1 and form_pages and number:
-            errors.append("С. 1. На титуле напечатан колонтитул с текстом.")
-        elif index > 1 and number != str(index):
+        if index < first_number and number:
+            label = "На титульном листе" if index == 1 else "На бланке"
+            errors.append(f"С. {index}. {label} напечатан колонтитул с текстом.")
+        elif index >= first_number and number != str(index):
             errors.append(f"С. {index}. Внизу страницы нет корректного номера.")
         if index <= form_pages:
             return ""
@@ -92,10 +93,12 @@ def _sheet(page, unit, index, form_pages, errors):
         return body
 
 
-def check_render(docx: Path, pdf: Path, *, form_pages: int = 0):
+def check_render(docx: Path, pdf: Path, *, form_pages: int = 0, first_number=None, tables=None):
     """Check ordinary text and headings after rendering; page breaks may move."""
     errors, warnings = [], []
-    stats = dict(pages=0, form_pages=form_pages, paragraphs=0, headings=0,
+    if first_number is None:
+        first_number = 2 if form_pages else 1
+    stats = dict(pages=0, form_pages=form_pages, first_numbered_page=first_number, paragraphs=0, headings=0,
                  missing=0, inline_exceptions=0)
     with pdfium.PdfDocument(pdf) as native, Path(pdf).open("rb") as stream:
         if type(form_pages) is not int or not 0 <= form_pages < len(native):
@@ -106,7 +109,7 @@ def check_render(docx: Path, pdf: Path, *, form_pages: int = 0):
         for i in range(len(native)):
             with closing(native[i]) as page:
                 sheets.append(_sheet(page, float(reader.pages[i].user_unit),
-                                     i+1, form_pages, errors))
+                                     i+1, form_pages, first_number, errors))
             offsets.append(offsets[-1]+len(sheets[-1]))
     joined = "".join(sheets)
     cursor = 0
@@ -128,7 +131,8 @@ def check_render(docx: Path, pdf: Path, *, form_pages: int = 0):
                               "Текст изменён, пропущен или нарушен порядок.")
                 break
             cursor = found + len(part)
-    _check_data_rows(docx, joined, stats, errors, warnings)
+    _check_data_rows(docx, joined, stats, errors, warnings,
+                     column_matches=set((tables or {}).get("column_matches", ())))
     if not stats["paragraphs"]:
         errors.append("В документе нет проверяемых абзацев.")
     if stats["inline_exceptions"]:
@@ -136,7 +140,7 @@ def check_render(docx: Path, pdf: Path, *, form_pages: int = 0):
     return {"errors": errors, "warnings": warnings, "stats": stats}
 
 
-def _check_data_rows(docx, joined, stats, errors, warnings):
+def _check_data_rows(docx, joined, stats, errors, warnings, *, column_matches=()):
     """Check compact rows in logical order. Wrapped cells may interleave in a PDF."""
     from docx import Document
     from docx.table import _Cell
@@ -168,15 +172,17 @@ def _check_data_rows(docx, joined, stats, errors, warnings):
             if not all(p.style.name == "GOSTCell" for cell in cells for p in cell.paragraphs):
                 continue
             values = [_clean(cell.text) for cell in cells]
-            if not all(values) or max(map(len, values)) > 16:
+            if not all(values) or (i not in column_matches and max(map(len, values)) > 16):
                 warnings.append(f"Таблица {i}, строка {j}. Проверьте длинные или пустые ячейки вручную.")
                 continue
             key = "".join(values)
             stats["data_rows"] += 1
             start = joined.find(key, position)
-            if start == -1:
+            # Wrapped cells may interleave in a linear PDF extraction. Still
+            # advance the search cursor for each row found in reading order.
+            if start == -1 and i not in column_matches:
                 errors.append(f"Таблица {i}, строка {j}. Проверьте текст, переносы и порядок ячеек в PDF.")
-            else:
+            elif start >= 0:
                 position = start + len(key)
 
 

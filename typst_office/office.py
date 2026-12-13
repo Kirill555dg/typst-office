@@ -416,7 +416,7 @@ def _slide(deck, w, h, image, lines, index, guard):
                 _font(run, style, ppt=True, scale=scale)
 
 
-def convert(src: Path, dest: Path, mode: str, dpi: int):
+def convert(src: Path, dest: Path, mode: str, dpi: int, *, diagnostics=None):
     """Convert to .docx, .odt or .pptx. Does not launch Office, execute macros or use OCR."""
     src, dest = Path(src), Path(dest)
     kind = dest.suffix.lower()
@@ -444,8 +444,11 @@ def convert(src: Path, dest: Path, mode: str, dpi: int):
                 lines, skipped = ([], 0) if mode == "faithful" else _extract(
                     page, flow=mode == "flow", word=kind == ".docx", languages=languages[idx])
                 if mode != "faithful" and (not lines or skipped):
-                    warnings.warn(f"Page {idx+1}: {len(lines)} editable lines, {skipped} unsupported text objects. "
-                                  "Review the result.", stacklevel=2)
+                    if diagnostics is not None:
+                        diagnostics.append({"page": idx+1, "editable_lines": len(lines), "on_background": skipped})
+                    else:
+                        warnings.warn(f"Page {idx+1}: {len(lines)} editable lines, {skipped} unsupported text objects. "
+                                      "Review the result.", stacklevel=2)
                 w, h = page.get_size()
                 guard, unit = 0, 1
                 if mode == "faithful" or kind == ".pptx":

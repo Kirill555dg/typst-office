@@ -14,14 +14,15 @@ from docx.oxml.ns import qn
 from docx.shared import Mm, Pt
 
 from .native_tags import Tagged, Node, Piece, text_runs
-from .word_forms import append_form
-from .word_layout import create, element, field
+from .word_forms import append_fixed_forms, append_form, finish_forms, suggest_fixed
+from .word_layout import CAPTION_GAP, TABLE_GAP, create, element, field
 from .word_math import omml
+from .word_code import match_code
 from .word_check import check_docx
 from .metadata import finalize, drop_template_preview
 
 
-def _write(p, runs, target=None, *, compact_url=False, title=None):
+def _write(p, runs, target=None, *, compact_url=False, title=None, bookmark=None):
     """Keep language spans editable, including within a single hyperlink."""
     node = element("hyperlink") if target else None
     if isinstance(target, str) and target:
@@ -41,18 +42,74 @@ def _write(p, runs, target=None, *, compact_url=False, title=None):
             text, title = title[:len(text)], title[len(text):]
         if not text:
             continue
-        run = p.add_run(text)
+        parts = text.split("\xad")
+        run = p.add_run(parts[0])
+        for tail in parts[1:]:
+            run._r.append(element("softHyphen"))
+            run.add_text(tail)
         if language:
             run._r.get_or_add_rPr().append(element("lang", val=language))
         if node is not None:
             node.append(run._r)
     if node is not None:
         p._p.append(node)
+        if bookmark is not None:
+            _bookmark(p, bookmark, node)
 
 
-def _bookmark(p, i):
-    p._p.insert(1 if p._p.pPr is not None else 0, element("bookmarkStart", id=i, name=f"part{i}"))
-    p._p.append(element("bookmarkEnd", id=i))
+def _bookmark(p, i, link=None):
+    start = element("bookmarkStart", id=i, name=f"part{i}")
+    end = element("bookmarkEnd", id=i)
+    if link is not None:
+        link.addprevious(start)
+        link.addnext(end)
+    else:
+        p._p.insert(1 if p._p.pPr is not None else 0, start)
+        p._p.append(end)
+
+
+def _check_cell_positions(grid, where):
+    # A non-breakable Typst figure may overflow its sheet. PDFium then returns
+    # truncated or empty values for cells drawn over one another. A successful
+    # Office round trip of that already damaged text would be misleading.
+    previous = {}
+    for number, (values, _, _) in enumerate(grid, 1):
+        for col, cell in enumerate(values):
+            if not isinstance(cell, Node) or not cell.pieces:
+                continue
+            piece = cell.pieces[0]
+            prev = previous.get(col)
+            if prev is not None and prev.page == piece.page:
+                bottom = max(prev.box[1], piece.box[1])
+                top = min(prev.box[3], piece.box[3])
+                height = min(prev.box[3]-prev.box[1], piece.box[3]-piece.box[1])
+                if height > 0 and top-bottom > height/2:
+                    raise ValueError(f"{where}, строка {number}. Ячейки наложились в PDF Typst. "
+                                     "Разрешите перенос таблицы между страницами.")
+            previous[col] = cell.pieces[-1]
+
+
+def _widths(rows, data, art):
+    """Retain the source column ratios when vertical rules bound the cells."""
+    count = len(data[0])
+    for row in rows:
+        if len(row.children) != count or any(not cell.pieces for cell in row.children):
+            continue
+        page = row.page
+        boxes = [cell.pieces[0].box for cell in row.children]
+        # All cells of this row must belong to this particular grid.
+        y = sum((b[1]+b[3]) / 2 for b in boxes) / count
+        rules = sorted({(x0+x1)/2 for x0, y0, x1, y1 in art[page]
+                        if x1-x0 <= 2 and y0 < y < y1})
+        if len(rules) == count + 1 and all(
+                left <= box[0] and box[2] <= right
+                for box, left, right in zip(boxes, rules, rules[1:])):
+            weights = [right-left for left, right in zip(rules, rules[1:])]
+            break
+    else:
+        # Borderless or incomplete grid. Limit the effect of long individual values.
+        weights = [max(7, min(22, max(map(len, col)))) ** .6 for col in zip(*data)]
+    return [165 * x / sum(weights) for x in weights]
 
 
 def _grid(doc, widths, border):
@@ -63,7 +120,7 @@ def _grid(doc, widths, border):
         t.style = "Table Grid"
     margins = element("tblCellMar")
     for side in ("left", "right"):
-        margins.append(element(side, w=34, type="dxa"))
+        margins.append(element(side, w=40 if border else 34, type="dxa"))
     t._tbl.tblPr.insert_element_before(margins, "w:tblLook")
     for column, width in zip(t.columns, widths):
         column.width = Mm(width)
@@ -82,6 +139,7 @@ def _row(t, values, *, header=False, terms=False):
         p.style = "GOSTTerm" if terms else "GOSTCell"
         if header:
             p.alignment = Align.CENTER
+            p.paragraph_format.keep_with_next = True
         if terms and j == 1:
             p.paragraph_format.left_indent = Mm(6)
             p.paragraph_format.first_line_indent = Mm(-6)
@@ -132,7 +190,7 @@ def _table_rows(rows, where):
 
 
 class _Report:
-    def __init__(self, path, equations, form_pages, breaks):
+    def __init__(self, path, equations, form_pages, breaks, form_mode="auto", hide_form_numbers=False):
         self.table_number = 0
         self.breaks = {k: set(v) for k, v in (breaks or {}).items()}
         self.source = Tagged(path)
@@ -143,13 +201,23 @@ class _Report:
         self.equations = {}
         self.notes = None
         self.targets = defaultdict(list)
+        self.citation_marks = {}
         self.blocks = []
-        for i in range(form_pages):
-            append_form(self.doc, path, i)
-        if form_pages:
+        fixed = form_pages and (form_mode == "fixed" or
+                                (form_mode == "auto" and suggest_fixed(path, form_pages)))
+        self.form_mode = ("fixed" if fixed else "editable") if form_pages else "none"
+        self.first_number = form_pages + 1 if fixed or hide_form_numbers else (2 if form_pages else 1)
+        if fixed:
+            append_fixed_forms(self.doc, path, form_pages)
+            self.warnings.append("Бланки вставлены целыми страницами. Проверьте номера, уже напечатанные в оригинале.")
+        elif form_pages:
+            for i in range(form_pages):
+                append_form(self.doc, path, i)
+            if hide_form_numbers:
+                finish_forms(self.doc, form_pages)
             self.warnings.append("Бланки восстановлены по печатным строкам. Для сдачи сверить с формой вуза.")
         formulae = []
-        for block in self.source.blocks:
+        for block in self.source.paragraph_blocks():
             if not isinstance(block, Node):
                 raise ValueError("Текст вне структурного блока Typst.")
             if block.page < 0:
@@ -163,11 +231,18 @@ class _Report:
             idx = len(self.blocks)
             self.blocks.append(block)
             self.targets[block.page].append((idx, block))
+            if block.kind == "LI" and next(block.walk("BibEntry"), None):
+                label = next(block.walk("Lbl"), None)
+                back = next(label.walk("Link"), None) if label else None
+                if back and isinstance(back.target, tuple):
+                    self.citation_marks[idx] = None
             formulae.extend(block.walk("Formula"))
         if not form_pages and self.blocks and self.blocks[0].kind != "H1":
             self.warnings.append("Титул не указан. Если в начале есть бланки, укажите --form-pages.")
         if not self.blocks:
             raise ValueError("В документе нет основного текста.")
+        self.code = match_code(self.blocks, equations)
+        equations = [e for e in equations if e.get("func") != "raw"]
         if len(formulae) != len(equations):
             raise ValueError("Число формул в структуре PDF и исходнике различается.")
         for item, eq in zip(formulae, equations):
@@ -240,12 +315,18 @@ class _Report:
         waiting = []
         def emit(pieces, node=None):
             nonlocal last
-            runs = list(text_runs(pieces))
+            # Typst's optional break points belong in body text only. Keep URLs,
+            # headings, captions and code free of discretionary word breaks.
+            runs = list(text_runs(pieces, soft_hyphens=node is None and p.style.name == "Normal"))
             text = "".join(t for t, _ in runs)
             value = text.strip()
             if not value:
+                if last and "\xa0" in text:
+                    last = last.rstrip() + "\xa0"
                 return
-            if (last and (last[-1].isspace() or text[0].isspace()
+            if last and (last.endswith("\xa0") or text.startswith("\xa0")):
+                p.add_run("\xa0")
+            elif (last and (last[-1].isspace() or text[0].isspace()
                          or (last[-1].isalnum() and value[0].isalnum()))
                     and value[0] not in ".,:;)]?!»" and last[-1] not in "([«"):
                 p.add_run(" ")
@@ -253,22 +334,28 @@ class _Report:
                 self.math(p, node)
             elif node and node.kind == "Link":
                 url = isinstance(node.target, str) and value.replace(" ", "") == node.target
-                _write(p, runs, self.target(node), compact_url=url)
+                target = self.target(node)
+                mark = None
+                # Several citations may share a paragraph. Bookmark the first
+                # occurrence of each source that has a return link in its label.
+                if (isinstance(target, tuple) and target[0] in self.citation_marks
+                        and self.citation_marks[target[0]] is None):
+                    mark = len(self.blocks) + target[0]
+                    self.citation_marks[target[0]] = mark
+                _write(p, runs, target, compact_url=url, bookmark=mark)
             else:
                 _write(p, runs)
             last = text
-        for child in block.children:
+        for child in block.inline_children():
             if isinstance(child, Piece):
                 waiting.append(child)
-            elif child.kind in ("Link", "Formula", "Note", "Lbl"):
+            else:
                 emit(waiting)
                 waiting.clear()
                 if child.kind == "Note":
                     self.footnote(p, child)
                 elif child.kind != "Lbl":
                     emit(child.pieces, child)
-            else:
-                waiting.extend(child.pieces)
         emit(waiting)
 
     def outline(self, block):
@@ -297,7 +384,7 @@ class _Report:
             caption = self.doc.add_paragraph(style="GOSTCaption")
             _write(caption, list(text_runs(explicit.pieces)))
         elif (len(first) == 1 and first[0].attrs.get("/RowSpan", 1) == 1
-              and first[0].text.startswith(("Таблица ", "Листинг "))):
+              and re.match(r"(?:Таблица|Листинг)\s+", first[0].text)):
             caption = self.doc.add_paragraph(style="GOSTCaption")
             _write(caption, list(text_runs(first[0].pieces)))
             rows.pop(0)
@@ -310,17 +397,21 @@ class _Report:
         if any(node is not block for node in block.walk("Table")):
             raise ValueError(f"{where}. Вложенные таблицы не поддерживаются.")
         grid = list(_table_rows(rows, where))
+        _check_cell_positions(grid, where)
         data = [[x.text if isinstance(x, Node) else x for x in values] for values, _, _ in grid]
-        # Approximate the original column balance from the header and cell text.
-        weights = [max(7, min(22, max(len(x) for x in col))) ** .6 for col in zip(*data)]
-        widths = [165 * x / sum(weights) for x in weights]
+        widths = _widths(rows, data, self.source.art)
         t = _grid(self.doc, widths, True)
+        if len(rows) == 1 and len(rows[0].children) == 1:
+            content = rows[0].children[0].children
+            if len(content) == 1 and id(content[0]) in self.code:
+                # A listing is a single breakable cell with native Word line breaks.
+                p = t.add_row().cells[0].paragraphs[0]
+                p.style = "GOSTCode"
+                p.add_run(self.code[id(content[0])])
+                return caption or p
         cuts = self.breaks.pop(label, set()) if label else set()
         headers = []
         count = 0
-        if not cuts and len({r.page for r in rows if r.page >= 0}) > 1:
-            self.warnings.append(f"{where}. Таблица занимает несколько листов. "
-                                 "Проверьте продолжение и задайте границы через --table-break.")
         for values, header, merges in grid:
             if header:
                 headers.append(values)
@@ -349,7 +440,7 @@ class _Report:
             text = self.blocks[i].text
             if re.match(r"^Примечани[яе](?:\s|$)", text):
                 return True
-            if not re.match(r"^\d+ ", text):
+            if not re.match(r"^\d+\s", text):
                 break
             i -= 1
         return False
@@ -359,7 +450,7 @@ class _Report:
         if re.fullmatch("H[1-4]", kind):
             structural = kind == "H1" and not re.match(r"^\d+\s", block.text)
             style = "GOSTSection" if structural else "Heading " + kind[1:]
-            title = re.sub(r"^(ПРИЛОЖЕНИЕ [А-ЯЁ]) ", r"\1\n", block.text)
+            title = re.sub(r"^(ПРИЛОЖЕНИЕ\s[А-ЯЁ])\s", r"\1\n", block.text)
             p = self.doc.add_paragraph(style=style)
             _write(p, list(text_runs(block.pieces)), title=title)
             if not self.doc.tables and len(self.doc.paragraphs) == 1:
@@ -380,16 +471,20 @@ class _Report:
             p = self.doc.add_paragraph(style="GOSTEquation")
             self.math(p, block)
             return p
-        if kind == "L":
-            paragraphs = []
-            for item in block.walk("LI"):
-                p = self.doc.add_paragraph(style="GOSTList")
-                label = next(item.walk("Lbl"), None)
-                if label:
-                    p.add_run(label.text + " ")
-                self.inline(p, next(item.walk("LBody")))
-                paragraphs.append(p)
-            return paragraphs[0]
+        if kind == "LI":
+            body = next(block.walk("LBody"))
+            reference = next(body.walk("BibEntry"), None) is not None
+            p = self.doc.add_paragraph(style="GOSTReference" if reference else "GOSTList")
+            label = next(block.walk("Lbl"), None)
+            if label and label.text:
+                mark = self.citation_marks.get(i)
+                if mark is not None:
+                    _write(p, list(text_runs(label.pieces)), (mark,))
+                else:
+                    self.inline(p, label)
+                p.add_run(" ")
+            self.inline(p, body)
+            return p
         if kind == "Div" and section == "СПИСОК ИСПОЛНИТЕЛЕЙ" and len(block.children) == 3:
             table = _grid(self.doc, [74, 35, 56], False)
             texts = [node.text for node in block.children]
@@ -408,18 +503,18 @@ class _Report:
             return t.cell(0, 0).paragraphs[0]
         caption = next(block.walk("Caption"), None)
         pic = next(block.walk("Figure"), None)
-        code = next(block.walk("Code"), None)
+        code = next((node for node in block.walk("Code") if id(node) in self.code), None)
         if pic or code:
             if pic:
                 p = self.doc.add_paragraph(style="GOSTFigure")
                 self.picture(p, pic)
             else:
-                rows = [line.text for line in code.walk("P")] or [code.text]
-                p = self.doc.add_paragraph("\n".join(rows), "GOSTCode")
+                p = self.doc.add_paragraph(self.code[id(code)], "GOSTCode")
             if caption:
                 cap = self.doc.add_paragraph(style="GOSTCaption")
                 _write(cap, list(text_runs(caption.pieces)))
                 cap.alignment = Align.CENTER
+                cap.paragraph_format.space_after = Pt(CAPTION_GAP)
                 p.paragraph_format.keep_with_next = True
             return p
         raise ValueError(f"С. {block.page+1}. Не поддержана структура {kind} в разделе {section}.")
@@ -428,9 +523,21 @@ class _Report:
         section = ""
         for i, block in enumerate(self.blocks):
             if block.kind == "H1":
-                section = block.text
+                section = block.text.replace("\xa0", " ")
             p = self.render(i, block, section)
             _bookmark(p, i)
+            before = p._p.getprevious()
+            if (i == 0 and self.form_mode == "editable" and len(self.doc.sections) == 1
+                    and block.kind != "H1"):
+                p.paragraph_format.page_break_before = True
+            if (before is not None and before.tag == qn("w:tbl") and
+                    p.style.name in {"Normal", "GOSTNote", "GOSTList", "GOSTReference"}):
+                p.paragraph_format.space_before = Pt(TABLE_GAP)
+            if (block.kind == "P" and len(block.text) < 180 and i+1 < len(self.blocks)
+                    and self.blocks[i+1].kind == "Div" and next(self.blocks[i+1].walk("Figure"), None)
+                    and next(block.walk("Link"), None)):
+                # Keep a short introduction with the picture it references.
+                p.paragraph_format.keep_with_next = True
             if block.kind == "Div" and next(block.walk("Figure"), None):
                 # If a short conclusion follows a picture, keep them together.
                 nxt = self.blocks[i+1] if i+1 < len(self.blocks) else None
@@ -442,13 +549,17 @@ class _Report:
         self.doc.save(output)
 
 
-def generate(pdf: Path, destination: Path, equations, form_pages=0, breaks=None):
+def generate(pdf: Path, destination: Path, equations, form_pages=0, breaks=None, *,
+             form_mode="auto", hide_form_numbers=False):
     """Only call with the PDF and resolved equations of the same compilation."""
-    report = _Report(pdf, equations, form_pages, breaks)
+    report = _Report(pdf, equations, form_pages, breaks, form_mode, hide_form_numbers)
     report.save(destination)
     audit = finalize(destination, report.source.metadata)
     result = check_docx(destination, title_page=bool(form_pages))
     result["metadata"] = audit
+    result["form_mode"] = report.form_mode
+    if result["stats"]["first_numbered_page"] != report.first_number:
+        result["errors"].append("Не совпадает первый лист с номером страницы.")
     result["warnings"].extend(report.warnings)
     result["stats"]["equations"] = sum(x is not None for x in report.equations.values())
     result["stats"]["formula_images"] = sum(x is None for x in report.equations.values())

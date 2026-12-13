@@ -14,8 +14,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from lxml import etree as xml
 from pypdf import PdfReader
 
-from .language import language_tag
-from .odt_metadata import audit_odt, update_odt
+from .pdf_metadata import render_warnings, source_properties
+from .odt_metadata import NS as ODT_NS, audit_odt, update_odt
 
 CORE = "docProps/core.xml"
 APP = "docProps/app.xml"
@@ -41,16 +41,16 @@ class Metadata:
     created: str
     modified: str
     generator: str
+    issues: tuple[str, ...] = ()
 
 
 def from_pdf(pdf: PdfReader) -> Metadata:
     """Use only the public fields of the reference. Never copy arbitrary PDF dictionaries."""
     info = pdf.metadata
+    properties, issues = source_properties(pdf)
 
     def text(key):
-        value = (info or {}).get(key)
-        if not isinstance(value, str):
-            return ""
+        value = properties.get(key, "")
         return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", "", value)
 
     def date(attr):
@@ -65,9 +65,9 @@ def from_pdf(pdf: PdfReader) -> Metadata:
         except (ValueError, TypeError, OverflowError):
             return ""
 
-    return Metadata(text("/Title"), text("/Author"), text("/Subject"), text("/Keywords"),
-                    language_tag(pdf.root_object.get("/Lang")), date("creation_date"),
-                    date("modification_date"), "typst-office " + version("typst-office"))
+    return Metadata(text("Title"), text("Author"), text("Subject"), text("Keywords"),
+                    text("Lang"), date("creation_date"),
+                    date("modification_date"), "typst-office " + version("typst-office"), issues)
 
 
 def drop_template_preview(office):
@@ -82,8 +82,10 @@ def drop_template_preview(office):
 
 
 def _properties(meta):
+    # Word and LibreOffice export the Office subject to PDF /Subject.
+    # Keep description as well for editors that expose it as a separate field.
     return {"dc:title": meta.title, "dc:creator": meta.author, "dc:description": meta.description,
-            "cp:keywords": meta.keywords, "dc:language": meta.language,
+            "dc:subject": meta.description, "cp:keywords": meta.keywords, "dc:language": meta.language,
             "dcterms:created": meta.created, "dcterms:modified": meta.modified}
 
 
@@ -93,7 +95,10 @@ def _tag(key):
 
 
 def _read(data):
-    root = xml.fromstring(data, xml.XMLParser(resolve_entities=False, no_network=True))
+    try:
+        root = xml.fromstring(data, xml.XMLParser(resolve_entities=False, no_network=True))
+    except xml.XMLSyntaxError:
+        raise ValueError("Повреждён XML свойств или стилей Office.") from None
     if root.getroottree().docinfo.doctype:
         raise ValueError("DTD не поддерживается при проверке свойств документа.")
     return root
@@ -147,10 +152,12 @@ def _ooxml(parts, meta):
     return changes
 
 
-def _audit_ooxml(parts, meta):
+def _audit_ooxml(parts, meta, *, legacy_subject=False):
     core, app = _read(parts[CORE]), _read(parts[APP])
     errors = []
     for key, expected in _properties(meta).items():
+        if key == "dc:subject" and legacy_subject:
+            continue
         values = [el.text or "" for el in core.findall(_tag(key))]
         if values != ([expected] if expected else []):
             errors.append(f"Поле {key} расходится с эталонным PDF.")
@@ -193,30 +200,47 @@ def _parts(archive, kind):
     return {i.filename: archive.read(i) for i in found}
 
 
+def _previous_export(parts, kind, meta):
+    """Recognize the old mapping only for existing packages with an intact description."""
+    props = None
+    if kind == ".odt":
+        if "meta.xml" in parts:
+            props = _read(parts["meta.xml"]).find("office:meta", ODT_NS)
+        generator = props.findtext("meta:generator", namespaces=ODT_NS) if props is not None else ""
+    else:
+        generator = _read(parts[APP]).findtext(EP + "Application") if APP in parts else ""
+        if generator == "typst-office 0.4.0" and CORE in parts:
+            props = _read(parts[CORE])
+    if re.fullmatch(r"typst-office [0-9]+(?:[.][0-9]+){2}", generator or ""):
+        meta = replace(meta, generator=generator)
+    legacy_subject = (generator == "typst-office 0.4.0" and bool(meta.description)
+                      and props is not None and props.find(_tag("dc:subject")) is None
+                      and [el.text for el in props.findall(_tag("dc:description"))] == [meta.description])
+    return meta, legacy_subject
+
+
 def verify(path: Path, meta: Metadata, *, generated=False):
     """Report differences, never include names, titles or other private values in JSON."""
     kind = path.suffix.lower()
     with ZipFile(path) as archive:
         parts = _parts(archive, kind)
+    warnings = list(meta.issues)
     # When checking an earlier release, its actual converter version is valid.
     # A fresh export, however, must match the installed version exactly.
-    if not generated:
-        if kind == ".odt":
-            key = ".//{urn:oasis:names:tc:opendocument:xmlns:meta:1.0}generator"
-            generator = _read(parts["meta.xml"]).findtext(key) if "meta.xml" in parts else ""
-        else:
-            generator = _read(parts[APP]).findtext(EP + "Application") if APP in parts else ""
-        if re.fullmatch(r"typst-office [0-9]+(?:[.][0-9]+){2}", generator or ""):
-            meta = replace(meta, generator=generator)
+    meta, legacy_subject = (meta, False) if generated else _previous_export(parts, kind, meta)
+    if legacy_subject:
+        warnings.append("В typst-office 0.4.0 описание сохранено в dc:description. "
+                        "Поле dc:subject отсутствует. Новая версия записывает оба поля.")
     if kind == ".odt":
-        errors = audit_odt(parts, meta)
+        errors = audit_odt(parts, meta, legacy_subject=legacy_subject)
     else:
         base = "word/styles.xml" if kind == ".docx" else "ppt/presentation.xml"
         if not {CORE, APP, base} <= parts.keys():
             errors = ["В документе отсутствуют обязательные для экспорта XML-файлы свойств или стилей."]
         else:
-            errors = _audit_ooxml(parts, meta)
-    return {"errors": errors, "source_fields": [k for k in vars(meta) if k != "generator" and getattr(meta, k)]}
+            errors = _audit_ooxml(parts, meta, legacy_subject=legacy_subject)
+    return {"errors": errors, "warnings": warnings, "reference_issues": bool(meta.issues),
+            "source_fields": [k for k in vars(meta) if k not in ("generator", "issues") and getattr(meta, k)]}
 
 
 def finalize(path: Path, meta: Metadata):
@@ -242,20 +266,3 @@ def finalize(path: Path, meta: Metadata):
             raise ValueError(" ".join(audit["errors"]))
         staged.replace(path)
     return audit
-
-
-def render_warnings(source: Metadata, rendered: Path):
-    """Report what the external renderer changed without rewriting its evidence."""
-    result = from_pdf(PdfReader(rendered))
-    warnings = []
-    for field, name in (("language", "язык"), ("author", "автора"), ("title", "заголовок")):
-        expected = getattr(source, field)
-        actual = getattr(result, field)
-        if not expected or actual == expected:
-            continue
-        if field == "language" and (expected.lower() == actual.lower() or
-                ("-" not in expected and actual.lower().startswith(expected.lower() + "-"))):
-            continue
-        verb = "изменил" if actual else "не сохранил"
-        warnings.append(f"При обратном экспорте редактор {verb} {name} документа в PDF.")
-    return warnings

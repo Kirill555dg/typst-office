@@ -36,7 +36,8 @@ class OdtMetadataTest(unittest.TestCase):
         for key, text in [('dc:title', self.meta.title), ('meta:initial-creator', 'Тест'),
                           ('dc:language', 'ru-RU'), ('meta:generator', self.meta.generator),
                           ('meta:creation-date', self.meta.created), ('dc:date', self.meta.modified),
-                          ('dc:description', self.meta.description), ('meta:keyword', self.meta.keywords)]:
+                          ('dc:description', self.meta.description), ('dc:subject', self.meta.description),
+                          ('meta:keyword', self.meta.keywords)]:
             self.assertEqual(doc.findtext('office:meta/' + key, namespaces=NS), text)
         self.assertIsNone(doc.find('office:meta/dc:creator', NS))
         styles = etree.fromstring(changes['styles.xml'])
@@ -84,11 +85,15 @@ class OdtMetadataTest(unittest.TestCase):
                 self.assertEqual({etree.QName(k).localname: v for k, v in props.items()}, attrs)
 
     def test_no_language_or_dates(self):
-        self.meta.language = self.meta.created = self.meta.modified = ''
+        self.parts['meta.xml'] = _xml(
+            '<office:document-meta office:version="1.3"><office:meta>'
+            '<dc:description>Template</dc:description><dc:subject>Template</dc:subject>'
+            '</office:meta></office:document-meta>')
+        self.meta.language = self.meta.created = self.meta.modified = self.meta.description = ''
         self.parts.update(update_odt(self.parts, self.meta))
         self.assertEqual(audit_odt(self.parts, self.meta), [])
         fields = etree.fromstring(self.parts['meta.xml'])
-        for key in ('dc:language', 'meta:creation-date', 'dc:date'):
+        for key in ('dc:language', 'meta:creation-date', 'dc:date', 'dc:description', 'dc:subject'):
             self.assertIsNone(fields.find('office:meta/' + key, NS))
 
     def test_detects_mismatch_and_missing_parts_without_values(self):

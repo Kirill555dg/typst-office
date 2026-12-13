@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "typst-office"
-version = "0.4.0"
+version = "0.5.0"
 description = "Build editable Office documents from Typst sources and check the document and its rendering."
 authors = [{name = "Kirill555dg"}]
 license = "MIT"

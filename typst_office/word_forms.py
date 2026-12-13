@@ -1,8 +1,4 @@
-"""Reconstruct editable title and assignment lines from a printed PDF form.
-
-This is an approximation for review, not a way to replace a required university original.
-Only horizontal text and rules and small embedded images are supported.
-"""
+"""Reconstruct editable form lines, or preserve complete initial sheets as pictures."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -10,10 +6,14 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from math import isclose, isfinite
 
+from docx.enum.section import WD_SECTION
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT, WD_TAB_LEADER
 from docx.shared import Pt
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdf
+from pypdf import PdfReader
+
+from .office import _backdrop, _render
 
 
 @dataclass
@@ -57,6 +57,28 @@ def _objects(page, text):
         transforms[obj.level + 1:] = [matrix]
 
 
+def _image(obj):
+    """Render only the image at native resolution, including its separate /SMask."""
+    w, h = obj.get_px_size()
+    if w * h > 65_000_000:
+        raise ValueError("Изображение на бланке слишком велико.")
+    # extract() loses soft masks, even when HasTransparency reports false.
+    # A pixel-aligned matrix prevents rounding up a fractional display size.
+    # Physical dimensions and placement are already recorded by _objects().
+    original = obj.get_matrix()
+    try:
+        obj.set_matrix(pdfium.PdfMatrix(w, 0, 0, h, 0, 0))
+        bitmap = obj.get_bitmap(render=True, scale_to_original=False)
+    finally:
+        obj.set_matrix(original)
+    data = BytesIO()
+    # PDFium owns the buffer. Its finalizer releases it after the last PIL view.
+    with bitmap.to_pil() as image:
+        image.save(data, format="PNG")
+    data.seek(0)
+    return data
+
+
 def _rows(page, bottom):
     left, _, right, top = page.get_bbox()
     if page.get_rotation():
@@ -71,13 +93,7 @@ def _rows(page, bottom):
             elif obj.type == pdf.FPDF_PAGEOBJ_IMAGE:
                 if x1-x0 > (right-left)/2 or y1-y0 > page.get_height()/3:
                     raise ValueError("Крупное изображение на бланке. Нужен оригинал с текстовым слоем.")
-                w, h = obj.get_px_size()
-                if w * h > 65_000_000:
-                    raise ValueError("Изображение на бланке слишком велико.")
-                data = BytesIO()
-                obj.extract(data)
-                data.seek(0)
-                spans.append(_Fragment(x0-left, x1-left, top-y0, y1-y0, image=data))
+                spans.append(_Fragment(x0-left, x1-left, top-y0, y1-y0, image=_image(obj)))
             elif obj.type == pdf.FPDF_PAGEOBJ_TEXT:
                 if pdf.FPDFTextObj_GetTextRenderMode(obj) == 3:
                     continue
@@ -153,7 +169,10 @@ def _fill(p, row, left, width):
             elif i and part.x-pos > 1:
                 p.add_run(" ").font.size = Pt(part.size)
         if part.image is not None:
-            p.add_run().add_picture(part.image, width=Pt(part.end-part.x), height=Pt(part.size))
+            shape = p.add_run().add_picture(part.image, width=Pt(part.end-part.x), height=Pt(part.size))
+            # Writer supplies its own padding when the inline distances are absent.
+            for side in "LRTB":
+                shape._inline.set("dist" + side, "0")
         else:
             run = p.add_run(part.text)
             run.font.name = "Times New Roman"
@@ -197,3 +216,102 @@ def append_form(doc, path, index):
         fmt.space_before = Pt(before)
         cursor += height + before
         _fill(p, row, left, width)
+
+
+def finish_forms(doc, count, *, fixed=False):
+    """Keep the original automatic PAGE footer only in the following body section."""
+    if not count:
+        return
+    main = doc.sections[-1]
+    main.first_page_footer.is_linked_to_previous = True
+    main.different_first_page_header_footer = False
+    main.start_type = WD_SECTION.NEW_PAGE
+    # Close on the actual last form paragraph. An extra paragraph from add_section()
+    # can overflow onto an empty sheet and shift every following page number.
+    props = main._sectPr.clone()
+    for ref in props.xpath("w:headerReference|w:footerReference"):
+        props.remove(ref)
+    doc.paragraphs[-1]._p.set_sectPr(props)
+    if fixed:
+        section = doc.sections[-2]
+        section.top_margin = section.bottom_margin = Pt(0)
+        section.left_margin = section.right_margin = Pt(0)
+        section.header_distance = section.footer_distance = Pt(0)
+
+
+def append_fixed_forms(doc, path, count):
+    """Place only the first A4 sheets as lossless images, without a second footer."""
+    if not count:
+        return
+    section = doc.sections[-1]
+    width, height = section.page_width.pt, section.page_height.pt
+    dpi = 300
+    with pdfium.PdfDocument(path) as source:
+        if not 0 < count <= len(source):
+            raise ValueError("Укажите фактическое число начальных листов бланков.")
+        source.init_forms()
+        for index in range(count):
+            with closing(source[index]) as page:
+                w, h = page.get_size()
+                if abs(w - width) > .3 or abs(h - height) > .3:
+                    raise ValueError(f"С. {index+1}. Для бланка нужен книжный лист A4.")
+                image = _render(page, dpi=dpi)
+            p = doc.add_paragraph(style="GOSTForm")
+            fmt = p.paragraph_format
+            fmt.line_spacing = Pt(1)
+            fmt.widow_control = False
+            fmt.page_break_before = bool(index)
+            # Allow half a source pixel per edge, as in faithful conversion.
+            # Otherwise Writer's twip rounding can shift the image by one pixel.
+            _backdrop(p, image, width, height, guard=36 / dpi)
+    finish_forms(doc, count, fixed=True)
+
+
+def _has_sheet_image(page):
+    # PDFium form bounds describe painted ink. The /BBox and transformation
+    # instead give us the size of the imported PDF page including white margins.
+    resources = page.get("/Resources")
+    if not resources or "/XObject" not in resources.get_object():
+        return False
+    images = resources.get_object()["/XObject"]
+    content = page.get_contents()
+    if content is None:
+        return False
+    left, bottom, right, top = map(float, page.cropbox)
+    matrix, stack = pdfium.PdfMatrix(), []
+    for args, op in content.operations:
+        if op == b"q":
+            stack.append(matrix)
+        elif op == b"Q" and stack:
+            matrix = stack.pop()
+        elif op == b"cm":
+            matrix = pdfium.PdfMatrix(*map(float, args)).multiply(matrix)
+        elif op == b"Do" and args[0] in images:
+            obj = images[args[0]]
+            transform = matrix
+            if obj.get("/Subtype") == "/Image":
+                box = (0, 0, 1, 1)
+            elif obj.get("/Subtype") == "/Form" and "/BBox" in obj:
+                box = obj["/BBox"]
+                if "/Matrix" in obj:
+                    transform = pdfium.PdfMatrix(*map(float, obj["/Matrix"])).multiply(matrix)
+            else:
+                continue
+            x0, y0, x1, y1 = transform.on_rect(*map(float, box))
+            # The 90% heuristic includes an A4 form inset by 5 mm but excludes
+            # small emblems, stamps and other incidental illustrations.
+            if (min(right, x1) - max(left, x0) >= .9 * (right - left)
+                    and min(top, y1) - max(bottom, y0) >= .9 * (top - bottom)):
+                return True
+    return False
+
+
+def suggest_fixed(path, count):
+    """Prefer a whole-sheet copy if any requested form includes an imported page."""
+    if not count:
+        return False
+    with open(path, "rb") as stream:
+        reader = PdfReader(stream)
+        if not 0 < count <= len(reader.pages):
+            raise ValueError("Укажите фактическое число начальных листов бланков.")
+        return any(_has_sheet_image(reader.pages[i]) for i in range(count))
